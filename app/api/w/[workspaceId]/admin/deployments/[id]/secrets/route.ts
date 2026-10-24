@@ -8,7 +8,9 @@
 import { logger } from '@/lib/utils';
 import { NextRequest, NextResponse } from 'next/server';
 import { getWorkspaceContext } from '@/lib/api/workspace-context';
+import { ensureDeploymentRoute } from '@/lib/auth/system-database';
 import { isEncryptionConfigured } from '@/lib/edge-functions/secrets-crypto';
+import { mirrorSecretToProject } from '@/lib/api/secret-write-through';
 
 /**
  * Validate secret name (SCREAMING_SNAKE_CASE)
@@ -70,7 +72,7 @@ export async function POST(
   { params }: { params: Promise<{ workspaceId: string; id: string }> }
 ): Promise<NextResponse> {
   try {
-    const { adapter } = await getWorkspaceContext(params);
+    const { adapter, workspaceId } = await getWorkspaceContext(params);
     const { id: deploymentId } = await params;
     const body = await request.json();
 
@@ -101,6 +103,9 @@ export async function POST(
     if (!deployment.databaseEnabled) {
       deployment.databaseEnabled = true;
       await adapter.enableDeploymentDatabase(deploymentId);
+      // Enabling the database outside the publish flow still has to make the deployment
+      // resolvable from routes addressed by id alone.
+      try { ensureDeploymentRoute(deploymentId, workspaceId); } catch { /* non-fatal */ }
       await adapter.updateDeployment?.(deployment);
     }
 
@@ -121,6 +126,13 @@ export async function POST(
     );
 
     const secret = deploymentDb.getSecret(id);
+
+    // The project owns this value; the runtime copy above is what the next publish would overwrite.
+    await mirrorSecretToProject(adapter, deployment.projectId, {
+      name: body.name,
+      value: body.value,
+      description: body.description || undefined,
+    });
 
     return NextResponse.json({ secret }, { status: 201 });
   } catch (error) {

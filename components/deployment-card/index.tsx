@@ -1,6 +1,8 @@
 'use client';
 
 import React from 'react';
+import { useTranslations } from 'next-intl';
+import { useLocalFormat } from '@/lib/i18n/use-local-format';
 import { Deployment, Project } from '@/lib/vfs/types';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -14,12 +16,10 @@ import {
 import {
   Globe,
   Settings,
-  Server,
   ExternalLink,
   Copy,
   RefreshCw,
   EyeOff,
-  Eye,
   Trash2,
   MoreVertical,
   AlertCircle,
@@ -30,21 +30,19 @@ import {
   Loader2,
   FileBox,
 } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
 import { ThumbnailArea } from '@/components/ui/thumbnail-area';
-import { captureDeploymentScreenshot } from '@/lib/utils/deployment-thumbnail';
+import { captureDeploymentPage } from '@/lib/utils/deployment-thumbnail';
+import { ReviewBadge } from '@/components/ui/review-badge';
 
 interface DeploymentCardProps {
   deployment: Deployment;
   project?: Project;
   isPublishing?: boolean;
-  onOpenSettings: (deployment: Deployment) => void;
-  onOpenServerSettings?: (deployment: Deployment) => void;
+  onClick?: (deployment: Deployment, section?: string) => void;
   onViewAnalytics: (deployment: Deployment) => void;
   onEditProject: (deployment: Deployment) => void;
   onPublish: (deploymentId: string) => void;
-  onDisable: (deploymentId: string) => void;
-  onEnable: (deploymentId: string) => void;
+  onUnpublish: (deploymentId: string) => void;
   onDelete: (deploymentId: string) => void;
   onExportAsTemplate?: (deployment: Deployment) => void;
   onThumbnailChange?: (deploymentId: string, image: string | undefined) => void;
@@ -54,27 +52,26 @@ export function DeploymentCard({
   deployment,
   project,
   isPublishing = false,
-  onOpenSettings,
-  onOpenServerSettings,
+  onClick,
   onViewAnalytics,
   onEditProject,
   onPublish,
-  onDisable,
-  onEnable,
+  onUnpublish,
   onDelete,
   onExportAsTemplate,
   onThumbnailChange,
 }: DeploymentCardProps) {
+  const td = useTranslations('deployments');
+  const when = useLocalFormat();
+  const tc = useTranslations('common');
+  const tdd = useTranslations('deploymentDetail');
   // Determine status
   const isPublished = deployment.lastPublishedVersion !== null && deployment.lastPublishedVersion !== undefined;
   const hasPendingChanges = isPublished && Number(deployment.settingsVersion) > Number(deployment.lastPublishedVersion);
 
-  const hostname = window.location.hostname;
-  const publicUrl = deployment.customDomain
-    ? `https://${deployment.customDomain}`
-    : deployment.slug
-    ? `https://${deployment.slug}.${hostname}`
-    : `${window.location.origin}/deployments/${deployment.id}`;
+  // Resolved by the server, which is the only side that knows whether the static proxy routes
+  // slug subdomains. Deriving it here from `slug` produced a dead https://{slug}.localhost.
+  const publicUrl = deployment.publicUrl || `${window.location.origin}/deployments/${deployment.id}`;
 
   const handleCopyUrl = () => {
     navigator.clipboard.writeText(publicUrl);
@@ -91,12 +88,7 @@ export function DeploymentCard({
         <ThumbnailArea
           image={deployment.previewImage || project?.previewImage}
           onCapture={isPublished ? async () => {
-            const deploymentUrl = deployment.customDomain
-              ? `https://${deployment.customDomain}`
-              : deployment.slug
-              ? `https://${deployment.slug}.${hostname}`
-              : `${window.location.origin}/deployments/${deployment.id}`;
-            return captureDeploymentScreenshot(deploymentUrl);
+            return captureDeploymentPage(deployment.id);
           } : undefined}
           onImageChange={(img) => onThumbnailChange?.(deployment.id, img)}
           size="md"
@@ -111,24 +103,23 @@ export function DeploymentCard({
 
         {/* Status Badge Overlay */}
         <div className="absolute top-2 right-2 flex gap-2">
-          {!deployment.enabled && (
-            <Badge variant="outline" className="bg-gray-100 dark:bg-gray-950 border-gray-300 dark:border-gray-800">
-              <EyeOff className="h-3 w-3 mr-1" />
-              Disabled
-            </Badge>
-          )}
-          {deployment.underConstruction && deployment.enabled && (
+          {deployment.underConstruction && isPublished && (
             <Badge variant="outline" className="bg-orange-100 dark:bg-orange-950 border-orange-300 dark:border-orange-800">
               <Construction className="h-3 w-3 mr-1" />
-              Under Construction
+              {tdd('underConstruction')}
             </Badge>
           )}
-          {hasPendingChanges && deployment.enabled && (
+          {hasPendingChanges && (
             <Badge variant="outline" className="bg-yellow-100 dark:bg-yellow-950 border-yellow-300 dark:border-yellow-800">
               <AlertCircle className="h-3 w-3 mr-1" />
-              Pending Changes
+              {tdd('pendingChanges')}
             </Badge>
           )}
+          <ReviewBadge
+            count={deployment.openReviewThreads ?? 0}
+            className="bg-amber-100 dark:bg-amber-950 border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-400"
+            onClick={onClick ? (e) => { e.stopPropagation(); onClick(deployment, 'review'); } : undefined}
+          />
         </div>
       </div>
 
@@ -137,7 +128,12 @@ export function DeploymentCard({
         {/* Title and Description */}
         <div className="mb-3">
           <h3 className="font-semibold text-lg truncate mb-1">{deployment.name}</h3>
-          {project && (
+          {deployment.projectMissing ? (
+            <div className="flex items-center gap-1 text-xs text-destructive">
+              <Folder className="h-3 w-3" />
+              <span className="truncate">{td('projectMissing')}</span>
+            </div>
+          ) : project && (
             <div className="flex items-center gap-1 text-xs text-muted-foreground">
               <Folder className="h-3 w-3" />
               <span className="truncate">{project.name}</span>
@@ -146,8 +142,8 @@ export function DeploymentCard({
         </div>
 
         {/* URL */}
-        {deployment.enabled && (
-          <div className="flex items-center gap-2 mb-3 p-2 bg-muted rounded text-xs">
+        {isPublished && (
+          <div className="flex items-center gap-2 mb-3 p-2 bg-muted rounded-md text-xs">
             <Globe className="h-3 w-3 text-muted-foreground flex-shrink-0" />
             <span className="flex-1 truncate">{publicUrl}</span>
             <Button
@@ -155,9 +151,18 @@ export function DeploymentCard({
               size="sm"
               className="h-6 w-6 p-0"
               onClick={handleCopyUrl}
-              title="Copy URL"
+              title={tc('actions.copyUrl')}
             >
               <Copy className="h-3 w-3" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 w-6 p-0"
+              onClick={handleViewLive}
+              title={td('viewLive')}
+            >
+              <ExternalLink className="h-3 w-3" />
             </Button>
           </div>
         )}
@@ -165,14 +170,14 @@ export function DeploymentCard({
         {/* Metadata */}
         <div className="flex items-center gap-4 mb-3 text-xs text-muted-foreground">
           <div>
-            Version: {deployment.settingsVersion}
+            {td('versionLabel', { version: deployment.settingsVersion })}
             {deployment.lastPublishedVersion && (
               <> / {deployment.lastPublishedVersion}</>
             )}
           </div>
           {deployment.publishedAt && (
             <div>
-              Published {formatDistanceToNow(new Date(deployment.publishedAt), { addSuffix: true })}
+              {td('publishedAgo', { when: when.relativeTime(deployment.publishedAt) })}
             </div>
           )}
         </div>
@@ -199,61 +204,51 @@ export function DeploymentCard({
           )}
           {deployment.analytics.enabled && (
             <Badge variant="secondary" className="text-xs">
-              Analytics
+              {tdd('nav.analytics')}
             </Badge>
           )}
           {(deployment.seo.title || deployment.seo.description) && (
             <Badge variant="secondary" className="text-xs">
-              SEO Configured
+              {td('seoConfigured')}
             </Badge>
           )}
           {deployment.compliance.enabled && (
             <Badge variant="secondary" className="text-xs">
-              Compliance
+              {tdd('nav.compliance')}
             </Badge>
           )}
         </div>
 
         {/* Actions */}
-        <div className="flex gap-2">
-          {deployment.enabled ? (
-            <>
-              <Button
-                variant={hasPendingChanges ? undefined : 'outline'}
-                size="sm"
-                className="flex-1"
-                onClick={() => onPublish(deployment.id)}
-                disabled={isPublishing}
-              >
-                <RefreshCw className={`h-4 w-4 mr-2 ${isPublishing ? 'animate-spin' : ''}`} />
-                {isPublishing
-                  ? 'Publishing...'
-                  : hasPendingChanges
-                    ? 'Publish Changes'
-                    : isPublished
-                      ? 'Republish'
-                      : 'Publish Deployment'}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleViewLive}
-                title="View Live"
-              >
-                <ExternalLink className="h-4 w-4" />
-              </Button>
-            </>
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              className="flex-1"
-              onClick={() => onEnable(deployment.id)}
-            >
-              <Eye className="h-4 w-4 mr-2" />
-              Enable
-            </Button>
-          )}
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="flex-1"
+            onClick={() => onClick?.(deployment)}
+          >
+            <Settings className="h-4 w-4 mr-2" />
+            {td('editDeployment')}
+          </Button>
+
+          <Button
+            variant={hasPendingChanges || !isPublished ? undefined : 'outline'}
+            size="sm"
+            className="min-w-0 flex-1"
+            onClick={() => onPublish(deployment.id)}
+            disabled={isPublishing}
+          >
+            <RefreshCw className={`h-4 w-4 mr-2 shrink-0 ${isPublishing ? 'animate-spin' : ''}`} />
+            <span className="truncate">
+              {isPublishing
+                ? tdd('publishing')
+                : hasPendingChanges
+                  ? tdd('publishChanges')
+                  : isPublished
+                    ? tc('actions.republish')
+                    : tc('actions.publish')}
+            </span>
+          </Button>
 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -264,47 +259,32 @@ export function DeploymentCard({
             <DropdownMenuContent align="end">
               <DropdownMenuItem onClick={() => onEditProject(deployment)}>
                 <Pencil className="h-4 w-4 mr-2" />
-                Edit Project
+                {td('editProject')}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => onOpenSettings(deployment)}>
-                <Settings className="h-4 w-4 mr-2" />
-                Deployment Settings
-              </DropdownMenuItem>
-              {deployment.databaseEnabled && (
-                <DropdownMenuItem onClick={() => onOpenServerSettings?.(deployment)}>
-                  <Server className="h-4 w-4 mr-2" />
-                  Server Settings
-                </DropdownMenuItem>
-              )}
               {deployment.analytics.enabled && deployment.analytics.provider === 'builtin' && (
                 <DropdownMenuItem onClick={() => onViewAnalytics(deployment)}>
                   <BarChart3 className="h-4 w-4 mr-2" />
-                  View Analytics
+                  {td('viewAnalytics')}
                 </DropdownMenuItem>
               )}
-              {deployment.enabled && (
+              {isPublished && (
                 <DropdownMenuItem onClick={handleCopyUrl}>
                   <Copy className="h-4 w-4 mr-2" />
-                  Copy URL
+                  {tc('actions.copyUrl')}
                 </DropdownMenuItem>
               )}
               {onExportAsTemplate && (
                 <DropdownMenuItem onClick={() => onExportAsTemplate(deployment)}>
                   <FileBox className="h-4 w-4 mr-2" />
-                  Export as Deployment Template
+                  {td('exportAsTemplate')}
                 </DropdownMenuItem>
               )}
               <DropdownMenuSeparator />
-              {deployment.enabled ? (
-                <DropdownMenuItem onClick={() => onDisable(deployment.id)}>
+              {isPublished && (
+                <DropdownMenuItem onClick={() => onUnpublish(deployment.id)}>
                   <EyeOff className="h-4 w-4 mr-2" />
-                  Disable Deployment
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem onClick={() => onEnable(deployment.id)}>
-                  <Eye className="h-4 w-4 mr-2" />
-                  Enable Deployment
+                  {tc('actions.unpublish')}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem
@@ -312,7 +292,7 @@ export function DeploymentCard({
                 className="text-destructive focus:text-destructive"
               >
                 <Trash2 className="h-4 w-4 mr-2" />
-                Delete Deployment
+                {td('deleteDeployment')}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

@@ -36,9 +36,22 @@ let createdDirs: string[] = [];
 let createdFiles: { path: string; content: string | ArrayBuffer }[] = [];
 let updatedFiles: { path: string; content: string | ArrayBuffer }[] = [];
 
+// Backend features live on the storage adapter, not the VFS. These tests are about files, so the
+// adapter here holds nothing: captureBackend still runs, and an empty snapshot is what it records.
+// checkpoint-backend.test.ts is where a populated one is exercised.
+const emptyBackendAdapter = {
+  listEdgeFunctions: async () => [],
+  listServerFunctions: async () => [],
+  listSecrets: async () => [],
+  listScheduledFunctions: async () => [],
+};
+
 const mockVfs = {
   init: vi.fn().mockResolvedValue(undefined),
   getDatabase: () => testDb,
+  getStorageAdapter: () => emptyBackendAdapter,
+  getProject: vi.fn().mockImplementation(async (id: string) => ({ id, name: id, settings: {} })),
+  updateProject: vi.fn().mockResolvedValue(undefined),
   listDirectory: vi.fn().mockImplementation(async () => projectFiles),
   readFile: vi.fn().mockImplementation(async (_pid: string, path: string) => {
     const f = projectFiles.find(f => f.path === path);
@@ -147,6 +160,51 @@ describe('CheckpointManager', () => {
       });
 
       expect(cp.baseRevisionId).toBe('cp_previous');
+    });
+
+    // The panel translates `label` and falls back to `description`, so a label that did not survive
+    // the store would show the English silently.
+    it('keeps a label across a reload from storage', async () => {
+      setProjectFiles([{ path: '/a.txt', content: 'a' }]);
+      await checkpointManager.createCheckpoint('proj1', 'Before import: Site', {
+        kind: 'manual',
+        label: { key: 'beforeImport', values: { name: 'Site' } },
+      });
+
+      vi.resetModules();
+      const reloaded = (await import('../checkpoint')).checkpointManager;
+      const [listed] = await reloaded.getCheckpoints('proj1');
+
+      expect(listed.label).toEqual({ key: 'beforeImport', values: { name: 'Site' } });
+      expect(listed.description).toBe('Before import: Site');
+    });
+
+    it('lists a label straight after create, before any reload', async () => {
+      setProjectFiles([{ path: '/a.txt', content: 'a' }]);
+      await checkpointManager.createCheckpoint('proj1', 'Pre-generation snapshot', {
+        kind: 'auto',
+        label: { key: 'preGeneration' },
+      });
+
+      const [listed] = await checkpointManager.getCheckpoints('proj1');
+      expect(listed.label).toEqual({ key: 'preGeneration' });
+    });
+
+    // Pinning reads the whole stored checkpoint and writes it back; the label has to ride along.
+    it('keeps a label through a pin and a reload', async () => {
+      setProjectFiles([{ path: '/a.txt', content: 'a' }]);
+      const cp = await checkpointManager.createCheckpoint('proj1', 'Before import: Site', {
+        kind: 'manual',
+        label: { key: 'beforeImport', values: { name: 'Site' } },
+      });
+      expect(await checkpointManager.pinCheckpoint(cp.id)).toBe(true);
+
+      vi.resetModules();
+      const reloaded = (await import('../checkpoint')).checkpointManager;
+      const [listed] = await reloaded.getCheckpoints('proj1');
+
+      expect(listed.pinned).toBe(true);
+      expect(listed.label).toEqual({ key: 'beforeImport', values: { name: 'Site' } });
     });
 
     it('captures nested directory structure', async () => {
@@ -364,6 +422,21 @@ describe('CheckpointManager', () => {
       expect(cps[4].description).toBe('CP3');
     });
 
+    it('does not prune a checkpoint pinned at create, so a user save survives later autos', async () => {
+      setProjectFiles([{ path: '/a.txt', content: 'a' }]);
+
+      const saved = await checkpointManager.createCheckpoint('proj1', 'Manual save', { kind: 'manual', pinned: true });
+
+      for (let i = 0; i < 6; i++) {
+        await new Promise(r => setTimeout(r, 5));
+        await checkpointManager.createCheckpoint('proj1', `CP${i}`);
+      }
+
+      const cps = await checkpointManager.getCheckpoints('proj1');
+      expect(cps.find(c => c.id === saved.id)?.pinned).toBe(true);
+      expect(cps.find(c => c.description === 'Manual save')).toBeDefined();
+    });
+
     it('does not prune pinned checkpoints', async () => {
       setProjectFiles([{ path: '/a.txt', content: 'a' }]);
 
@@ -526,8 +599,6 @@ describe('CheckpointManager', () => {
 
       checkpointManager.unloadProject('proj1');
 
-      // proj1 metadata cleared from RAM (getCheckpoints will reload from DB)
-      // proj2 still in memory
       const p2 = await checkpointManager.getCheckpoints('proj2');
       expect(p2).toHaveLength(1);
     });

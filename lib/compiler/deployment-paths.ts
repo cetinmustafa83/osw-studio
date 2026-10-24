@@ -5,7 +5,6 @@
  * dependencies and can be unit-tested directly.
  */
 
-import { VirtualFile } from '@/lib/vfs/types';
 
 export interface DeploymentServing {
   /** True when the deployment is served at a root (needs root-relative asset paths). */
@@ -21,13 +20,15 @@ export interface DeploymentServing {
  * - static proxy (Caddy subdomains) active AND a slug → served at the slug
  *   subdomain root (root-relative paths)
  * - otherwise → served under /deployments/{id}/ by the Next route (prefixed
- *   paths). A slug alone doesn't imply root serving, since publish always
- *   assigns one.
+ *   paths), on `sitesOrigin` when one is configured without the static proxy
+ *   and on the app's own origin otherwise, as `sitesMode()` in
+ *   lib/web/site-origin.ts decides. A slug alone doesn't imply root
+ *   serving, since publish always assigns one.
  */
 export function resolveDeploymentServing(
   deployment: { slug?: string; customDomain?: string },
   deploymentId: string,
-  opts: { staticProxyEnabled: boolean; appUrl: string }
+  opts: { staticProxyEnabled: boolean; appUrl: string; sitesOrigin?: string | null }
 ): DeploymentServing {
   const servedViaSubdomain = opts.staticProxyEnabled && !!deployment.slug;
   const servedAtRoot = !!deployment.customDomain || servedViaSubdomain;
@@ -36,7 +37,7 @@ export function resolveDeploymentServing(
     ? `https://${deployment.customDomain}`
     : servedViaSubdomain
     ? `https://${deployment.slug}.${instanceDomain}`
-    : `${opts.appUrl}/deployments/${deploymentId}`;
+    : `${(!opts.staticProxyEnabled && opts.sitesOrigin) || opts.appUrl}/deployments/${deploymentId}`;
   return { servedAtRoot, baseUrl };
 }
 
@@ -46,15 +47,31 @@ export function resolveDeploymentServing(
 export function replaceAssetPathsWithDeploymentPrefix(
   content: string,
   blobUrlToPath: Map<string, string>,
-  allFiles: VirtualFile[],
   deploymentId: string,
   servedAtRoot?: boolean
 ): string {
-  let result = content;
-
   // If served at domain root (custom domain or subdomain slug), use root-relative paths.
   // Otherwise use deployment-prefixed paths for direct /deployments/{id}/ access.
-  const pathPrefix = servedAtRoot ? '' : `/deployments/${deploymentId}`;
+  return replaceAssetPathsWithPrefix(
+    content,
+    blobUrlToPath,
+    servedAtRoot ? '' : `/deployments/${deploymentId}`
+  );
+}
+
+/**
+ * Replace both blob URLs and file path references with absolute paths under `pathPrefix`.
+ *
+ * The prefix is a parameter rather than derived from the deployment because one compiled site is
+ * published to more than one place: the public copy under `/deployments/{id}` (or a domain root,
+ * where the prefix is empty) and the review copy under `/review/{id}`.
+ */
+export function replaceAssetPathsWithPrefix(
+  content: string,
+  blobUrlToPath: Map<string, string>,
+  pathPrefix: string
+): string {
+  let result = content;
 
   // First, replace all blob URLs with appropriate paths
   for (const [blobUrl, filePath] of blobUrlToPath) {

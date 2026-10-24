@@ -18,7 +18,9 @@ import {
   registerOpenRouterPricingFromApi,
   registerPricingFromProviderModels,
 } from '@/lib/llm/pricing-cache';
+import { enrichModelsFromModelsDev, loadModelsFromModelsDev } from '@/lib/llm/models-dev';
 import { logger } from '@/lib/utils';
+import { FREE_MODELS_ID, FREE_MODELS_PROVIDERS, freeModelsEntry } from '@/lib/llm/suggestions/free-models';
 
 // ---------------------------------------------------------------------------
 // loadProviderModels
@@ -35,6 +37,14 @@ import { logger } from '@/lib/utils';
  * - Does NOT throw; returns [] on unrecoverable errors.
  */
 export async function loadProviderModels(provider: ProviderId): Promise<ProviderModel[]> {
+  const models = await loadProviderModelsFromSource(provider);
+  // "Free models" heads the list where it is offered. Added here rather than cached, so the cache
+  // only ever holds what the provider listed.
+  if (!FREE_MODELS_PROVIDERS.has(provider) || models.length === 0 || models.some((m) => m.id === FREE_MODELS_ID)) return models;
+  return [freeModelsEntry(), ...models];
+}
+
+async function loadProviderModelsFromSource(provider: ProviderId): Promise<ProviderModel[]> {
   const providerConfig = getProvider(provider);
   const apiKey = configManager.getProviderApiKey(provider);
 
@@ -47,8 +57,13 @@ export async function loadProviderModels(provider: ProviderId): Promise<Provider
   const cachedEntry = configManager.getCachedModels(provider);
   if (cachedEntry) {
     const cached = cachedEntry.models as ProviderModel[];
+    await enrichModelsFromModelsDev(provider, cached);
     if (provider === 'openrouter') {
       registerPricingFromProviderModels('openrouter', cached);
+    }
+    if (provider === 'openai-codex') {
+      const ids = new Set(cached.map(model => model.id));
+      return [...cached, ...(providerConfig.models || []).filter(model => model.outputModalities?.includes('image') && !ids.has(model.id))];
     }
     return cached;
   }
@@ -166,10 +181,16 @@ export async function loadProviderModels(provider: ProviderId): Promise<Provider
         registerPricingFromProviderModels('huggingface', loadedModels);
       }
     } else if (providerConfig.supportsModelDiscovery) {
-      const modelEntries = await getAvailableModels(apiKey || undefined, provider, providerConfig.baseUrl);
+      const modelEntries = await getAvailableModels(apiKey || undefined, provider, providerConfig.baseUrl, providerConfig.customHeaders);
       loadedModels = modelEntries.map((entry) => normalizeModelEntry(entry, 128000));
-    } else if (providerConfig.models) {
-      loadedModels = providerConfig.models;
+    } else {
+      const devModels = await loadModelsFromModelsDev(provider);
+      loadedModels = devModels ?? providerConfig.models ?? [];
+    }
+
+    // Enrich with models.dev pricing for models that don't have it
+    if (loadedModels.length > 0) {
+      await enrichModelsFromModelsDev(provider, loadedModels);
     }
 
     // Cache results

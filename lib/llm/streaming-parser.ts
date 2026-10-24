@@ -7,6 +7,7 @@ import { ProviderId } from './providers/types';
 import { logger } from '../utils';
 import { VirtualFile } from '@/lib/vfs';
 import { resolveWireFormat } from './providers/wire-format';
+import { FREE_MODELS_FALLBACK } from './suggestions/free-models';
 
 // Re-export for consumers that import from streaming-parser
 export type { ReasoningDetail };
@@ -23,7 +24,7 @@ export interface StreamResponse {
   invalidToolName?: string;
   reasoningDetails?: ReasoningDetail[];  // Structured reasoning blocks (Gemini signatures, etc.) for multi-turn replay
   /** Midstream error surfaced via SSE chunk { choices: [], error: {...} }. */
-  midstreamError?: { code?: number | string; message: string };
+  midstreamError?: { code?: number | string; message: string; metadata?: Record<string, unknown> };
 }
 
 export interface StreamParserOptions {
@@ -51,6 +52,7 @@ export async function parseStreamingResponse(
 ): Promise<StreamResponse> {
   const { provider, suppressAssistantDelta = false, onProgress } = options;
   const isAnthropic = resolveWireFormat(provider as ProviderId, options.model) === 'anthropic';
+  let routerModelAnnounced = false;
   const reader = response.body?.getReader();
   if (!reader) throw new Error('No response stream');
 
@@ -159,7 +161,7 @@ export async function parseStreamingResponse(
   const STREAM_READ_TIMEOUT_MS = 45_000;
   let streamTimedOut = false;
   let readTimer: ReturnType<typeof setTimeout> | null = null;
-  let midstreamError: { code?: number | string; message: string } | undefined;
+  let midstreamError: { code?: number | string; message: string; metadata?: Record<string, unknown> } | undefined;
 
   try {
     while (true) {
@@ -206,17 +208,28 @@ export async function parseStreamingResponse(
 
           try {
             const json = JSON.parse(data);
+            // OpenRouter's free router answers with a model of its own choosing, named on every
+            // chunk; nothing else says which one is answering.
+            if (!routerModelAnnounced && options.model === FREE_MODELS_FALLBACK && typeof json.model === 'string'
+                && json.model && json.model !== FREE_MODELS_FALLBACK) {
+              routerModelAnnounced = true;
+              onProgress?.('model_resolved', { provider, model: json.model });
+            }
 
             // Midstream error: some providers (OpenRouter → Minimax, etc.) deliver
-            // upstream errors as a normal chunk with empty choices and an error field
-            // instead of an HTTP error. Capture the message so the orchestrator can
-            // surface it instead of bottoming out in stream_timeout.
-            if (json.error && (!json.choices || json.choices.length === 0)) {
+            // upstream errors as a normal chunk with an error field instead of an HTTP
+            // error, with empty choices or one finished with `finish_reason: "error"`.
+            // Capture it so the orchestrator can surface it instead of bottoming out in
+            // stream_timeout; OpenRouter's metadata says what kind of refusal it was.
+            const finishedWithError = Array.isArray(json.choices)
+              && json.choices.some((c: { finish_reason?: string } | null) => c?.finish_reason === 'error');
+            if (json.error && (!json.choices || json.choices.length === 0 || finishedWithError)) {
               const err = json.error;
               const message = typeof err === 'string'
                 ? err
                 : (err.message || JSON.stringify(err));
-              midstreamError = { code: err.code, message };
+              const metadata = err && typeof err === 'object' && err.metadata && typeof err.metadata === 'object' ? err.metadata : undefined;
+              midstreamError = { code: err.code, message, ...(metadata ? { metadata } : {}) };
               logger.warn(`[StreamParser] Midstream error: ${message}`);
               onProgress?.('stream_error', { code: err.code, message });
               continue;

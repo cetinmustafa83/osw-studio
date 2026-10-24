@@ -1,12 +1,16 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { useTranslations } from 'next-intl';
+import { useLocalFormat } from '@/lib/i18n/use-local-format';
 import { Project } from '@/lib/vfs/types';
 import { getRuntimeBadge } from '@/lib/runtimes/registry';
 import { vfs } from '@/lib/vfs';
 import { logger } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { SyncStatusBadge } from './sync-status-badge';
+import { useProjectSyncState } from '@/lib/hooks/use-project-sync-state';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -30,7 +34,6 @@ import {
 } from 'lucide-react';
 import { ThumbnailArea } from '@/components/ui/thumbnail-area';
 import { captureProjectScreenshot } from '@/lib/utils/project-thumbnail';
-import { formatDistanceToNow } from 'date-fns';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -48,7 +51,7 @@ interface ProjectCardProps {
   onExportZip: (project: Project) => void;
   onDuplicate: (project: Project) => void;
   onPreview: (project: Project) => void;
-  onUpdate: (project: Project) => void;
+  onUpdate: (projectId: string, changes: Partial<Project>) => Promise<void>;
   onExportAsTemplate?: (project: Project) => void;
   onBackend?: (project: Project) => void;
   viewMode?: 'grid' | 'list';
@@ -78,6 +81,15 @@ export const ProjectCard = React.memo(function ProjectCard({
   forceMenuOpen = false,
   highlightExport = false,
 }: ProjectCardProps) {
+  const t = useTranslations('projects');
+  const tc = useTranslations('common');
+  const when = useLocalFormat();
+  const changeThumbnail = (image: string | undefined) => {
+    onUpdate(project.id, { previewImage: image, previewUpdatedAt: image ? new Date() : undefined }).catch((error) => {
+      logger.error('Failed to update project thumbnail:', error);
+      toast.error(t('updateFailed'));
+    });
+  };
   const [isEditing, setIsEditing] = useState(false);
   const [editedName, setEditedName] = useState(project.name);
   const [editedDescription, setEditedDescription] = useState(project.description || '');
@@ -103,32 +115,32 @@ export const ProjectCard = React.memo(function ProjectCard({
 
   const saveEdits = async () => {
     if (!editedName.trim()) {
-      toast.error('Project name cannot be empty');
+      toast.error(t('nameEmpty'));
       setEditedName(project.name);
       setIsEditing(false);
       return;
     }
 
     if (editedName.length > 50) {
-      toast.error('Project name must be 50 characters or less');
+      toast.error(t('nameTooLong'));
       return;
     }
 
     if (editedDescription.length > 200) {
-      toast.error('Description must be 200 characters or less');
+      toast.error(t('descTooLong'));
       return;
     }
 
     try {
-      project.name = editedName.trim();
-      project.description = editedDescription.trim() || undefined;
-      await vfs.updateProject(project);
-      onUpdate(project);
+      await onUpdate(project.id, {
+        name: editedName.trim(),
+        description: editedDescription.trim() || undefined,
+      });
       setIsEditing(false);
-      toast.success('Project updated');
+      toast.success(t('updated'));
     } catch (error) {
       logger.error('Failed to update project:', error);
-      toast.error('Failed to update project');
+      toast.error(t('updateFailed'));
       setEditedName(project.name);
       setEditedDescription(project.description || '');
     }
@@ -178,11 +190,17 @@ export const ProjectCard = React.memo(function ProjectCard({
   // Runtime badge display
   const runtime = project.settings?.runtime || 'handlebars';
   const runtimeBadge = getRuntimeBadge(runtime);
+  // Server mode only: tells the user at a glance that a project has drifted from the server,
+  // which previously required opening the Server Sync dialog to discover.
+  const { statuses } = useProjectSyncState();
+  const syncStatus = process.env.NEXT_PUBLIC_SERVER_MODE === 'true'
+    ? statuses.get(project.id)
+    : undefined;
 
   // Format cost display
   const formatCost = (cost?: number) => {
     if (!cost || cost === 0) return null;
-    return `$${cost.toFixed(2)}`;
+    return when.number(cost, { style: 'currency', currency: 'USD' });
   };
 
   if (viewMode === 'list') {
@@ -197,7 +215,7 @@ export const ProjectCard = React.memo(function ProjectCard({
           <ThumbnailArea
             image={project.previewImage}
             onCapture={() => captureProjectScreenshot(project.id)}
-            onImageChange={(img) => onUpdate({ ...project, previewImage: img, previewUpdatedAt: img ? new Date() : undefined })}
+            onImageChange={changeThumbnail}
             size="sm"
           />
 
@@ -223,7 +241,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                         className="h-7 text-sm font-semibold"
                         autoFocus
                         maxLength={50}
-                        placeholder="Project name"
+                        placeholder={t('nameLabel')}
                       />
                       <Button size="icon" variant="ghost" className="h-6 w-6 shrink-0" onClick={saveEdits}>
                         <Check className="h-3 w-3" />
@@ -242,7 +260,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') cancelEdit();
                       }}
-                      placeholder="Add a description..."
+                      placeholder={t('addDescription')}
                       className="min-h-[60px] text-sm resize-none"
                       maxLength={200}
                     />
@@ -255,6 +273,9 @@ export const ProjectCard = React.memo(function ProjectCard({
                   <div className="flex items-center gap-2">
                     <h3 className="font-semibold truncate">{project.name}</h3>
                     <Badge className={`text-xs px-1.5 py-0 h-auto shrink-0 ${runtimeBadge.className}`}>{runtimeBadge.label}</Badge>
+                    {syncStatus && syncStatus !== 'synced' && (
+                      <SyncStatusBadge status={syncStatus} showLabel={false} />
+                    )}
                     <Button
                       size="icon"
                       variant="ghost"
@@ -277,7 +298,7 @@ export const ProjectCard = React.memo(function ProjectCard({
 
                   {/* Updated timestamp */}
                   <p className="text-xs text-muted-foreground">
-                    Updated {formatDistanceToNow(project.updatedAt, { addSuffix: true })}
+                    {t('updatedAgo', { when: when.relativeTime(project.updatedAt) })}
                   </p>
                 </>
               )}
@@ -290,7 +311,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
                   <span className="flex items-center gap-1">
                     <FolderOpen className="h-4 w-4" />
-                    {stats.fileCount} {stats.fileCount === 1 ? 'file' : 'files'}
+                    {t('fileCount', { count: stats.fileCount })}
                   </span>
                   <span className="flex items-center gap-1">
                     <HardDrive className="h-4 w-4" />
@@ -336,7 +357,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   onPreview(project);
                 }}>
                   <Eye className="mr-2 h-4 w-4" />
-                  Preview
+                  {t('menu.preview')}
                 </DropdownMenuItem>
                 {onBackend && (
                   <DropdownMenuItem onClick={(e) => {
@@ -344,7 +365,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                     onBackend(project);
                   }}>
                     <Server className="mr-2 h-4 w-4" />
-                    Backend
+                    {t('menu.backend')}
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem onClick={(e) => {
@@ -352,7 +373,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   onDuplicate(project);
                 }}>
                   <Copy className="mr-2 h-4 w-4" />
-                  Duplicate
+                  {t('menu.duplicate')}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onClick={(e) => {
@@ -360,7 +381,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   onExportZip(project);
                 }}>
                   <Package className="mr-2 h-4 w-4" />
-                  Export as ZIP
+                  {t('menu.exportZip')}
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={(e) => {
@@ -370,7 +391,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   data-tour-id={highlightExport ? 'project-export-json' : undefined}
                 >
                   <Download className="mr-2 h-4 w-4" />
-                  Export as JSON
+                  {t('menu.exportJson')}
                 </DropdownMenuItem>
                 {onExportAsTemplate && (
                   <DropdownMenuItem onClick={(e) => {
@@ -378,7 +399,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                     onExportAsTemplate(project);
                   }}>
                     <FileBox className="mr-2 h-4 w-4" />
-                    Create a Template
+                    {t('menu.createTemplate')}
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuSeparator />
@@ -390,7 +411,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   }}
                 >
                   <Trash2 className="mr-2 h-4 w-4" />
-                  Delete
+                  {tc('actions.delete')}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -413,11 +434,14 @@ export const ProjectCard = React.memo(function ProjectCard({
         <ThumbnailArea
           image={project.previewImage}
           onCapture={() => captureProjectScreenshot(project.id)}
-          onImageChange={(img) => onUpdate({ ...project, previewImage: img, previewUpdatedAt: img ? new Date() : undefined })}
+          onImageChange={changeThumbnail}
           size="md"
         />
-        <div className="absolute bottom-2 left-2">
+        <div className="absolute bottom-2 left-2 flex items-center gap-1.5">
           <Badge className={`text-xs px-1.5 py-0.5 shadow-sm ${runtimeBadge.className}`}>{runtimeBadge.label}</Badge>
+          {syncStatus && syncStatus !== 'synced' && (
+            <SyncStatusBadge status={syncStatus} showLabel={false} className="shadow-sm" />
+          )}
         </div>
       </div>
 
@@ -483,7 +507,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 onPreview(project);
               }}>
                 <Eye className="mr-2 h-4 w-4" />
-                Preview
+                {t('menu.preview')}
               </DropdownMenuItem>
               {onBackend && (
                 <DropdownMenuItem onClick={(e) => {
@@ -491,7 +515,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   onBackend(project);
                 }}>
                   <Server className="mr-2 h-4 w-4" />
-                  Backend
+                  {t('menu.backend')}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onClick={(e) => {
@@ -499,7 +523,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 onDuplicate(project);
               }}>
                 <Copy className="mr-2 h-4 w-4" />
-                Duplicate
+                {t('menu.duplicate')}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={(e) => {
@@ -507,7 +531,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 onExportZip(project);
               }}>
                 <Package className="mr-2 h-4 w-4" />
-                Export as ZIP
+                {t('menu.exportZip')}
               </DropdownMenuItem>
               <DropdownMenuItem
                 onClick={(e) => {
@@ -517,7 +541,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 data-tour-id={highlightExport ? 'project-export-json' : undefined}
               >
                 <Download className="mr-2 h-4 w-4" />
-                Export as JSON
+                {t('menu.exportJson')}
               </DropdownMenuItem>
               {onExportAsTemplate && (
                 <DropdownMenuItem onClick={(e) => {
@@ -525,7 +549,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                   onExportAsTemplate(project);
                 }}>
                   <FileBox className="mr-2 h-4 w-4" />
-                  Create a Template
+                  {t('menu.createTemplate')}
                 </DropdownMenuItem>
               )}
               <DropdownMenuSeparator />
@@ -537,7 +561,7 @@ export const ProjectCard = React.memo(function ProjectCard({
                 }}
               >
                 <Trash2 className="mr-2 h-4 w-4" />
-                Delete
+                {tc('actions.delete')}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -552,7 +576,7 @@ export const ProjectCard = React.memo(function ProjectCard({
               onKeyDown={(e) => {
                 if (e.key === 'Escape') cancelEdit();
               }}
-              placeholder="Add a description..."
+              placeholder={t('addDescription')}
               className="min-h-[60px] text-sm resize-none"
               maxLength={200}
             />
@@ -568,7 +592,7 @@ export const ProjectCard = React.memo(function ProjectCard({
               </p>
             ) : (
               <p className="text-sm text-muted-foreground/50 italic">
-                No description
+                {t('noDescription')}
               </p>
             )}
           </div>
@@ -582,7 +606,7 @@ export const ProjectCard = React.memo(function ProjectCard({
             <div className="flex items-center gap-3 text-sm text-muted-foreground pt-2 border-t">
               <span className="flex items-center gap-1">
                 <FolderOpen className="h-4 w-4" />
-                {stats.fileCount} {stats.fileCount === 1 ? 'file' : 'files'}
+                {t('fileCount', { count: stats.fileCount })}
               </span>
               <span className="flex items-center gap-1">
                 <HardDrive className="h-4 w-4" />
@@ -612,7 +636,7 @@ export const ProjectCard = React.memo(function ProjectCard({
 
         {/* Timestamps */}
         <div className="text-xs text-muted-foreground pt-2 border-t">
-          <p>Updated {formatDistanceToNow(project.updatedAt, { addSuffix: true })}</p>
+          <p>{t('updatedAgo', { when: when.relativeTime(project.updatedAt) })}</p>
         </div>
       </div>
     </div>

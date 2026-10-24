@@ -5,15 +5,20 @@
  * Provides methods to push local data to server and pull server data to browser.
  */
 
+import { translator } from '@/lib/i18n/runtime';
 import { Project, VirtualFile, CustomTemplate } from './types';
 import { Skill } from './skills/types';
 import type { ModelTemplate } from '@/lib/llm/models/assignment';
 import type { CustomConnection } from '@/lib/llm/providers/connection-record';
 import { EnhancedSyncStatusResponse } from './sync-types';
+import { encodeTemplateFiles, decodeTemplateFiles } from './binary-encoding';
+import { isArrayBuffer } from './is-array-buffer';
+import { apiFetch } from '@/lib/api/backend-status';
 
 export interface SyncResult {
   success: boolean;
   error?: string;
+  project?: Project;
 }
 
 export interface ProjectSyncResult extends SyncResult {
@@ -22,10 +27,7 @@ export interface ProjectSyncResult extends SyncResult {
 
 export interface FilesSyncResult extends SyncResult {
   count?: number;
-}
-
-export interface ProjectListSyncResult extends SyncResult {
-  projects?: Project[];
+  revision?: number;
 }
 
 export interface FilesListSyncResult extends SyncResult {
@@ -36,6 +38,76 @@ interface FileManifestEntry {
   path: string;
   updatedAt: string | Date;
   size?: number;
+}
+
+/** Reported as each batch of a chunked push lands, so callers can show a ratio, not a spinner. */
+export interface PushProgress {
+  batch: number;
+  batches: number;
+}
+
+/**
+ * Target serialized bytes per push batch.
+ *
+ * Next buffers each request body so it can be replayed into middleware and **truncates** it past
+ * `experimental.proxyClientMaxBodySize` rather than rejecting it, so the route receives a body cut
+ * mid-string and `request.json()` throws what looks like data corruption. `next.config.ts` raises
+ * that ceiling to 32MB, and batching well under it keeps the ceiling from being load-bearing —
+ * which matters because a HuggingFace Space or a self-hosted instance behind someone else's proxy
+ * is not ours to configure.
+ */
+const PUSH_BATCH_BYTES = 5 * 1024 * 1024;
+
+/**
+ * A single file this large cannot be batched, since a batch cannot be smaller than the file in it.
+ * Set below the 32MB ceiling so the rest of the request body fits. Named in the error rather than
+ * skipped: a file dropped from a push leaves the server holding a project that is quietly wrong.
+ */
+const PUSH_FILE_LIMIT_BYTES = 24 * 1024 * 1024;
+
+type SerializedFile = VirtualFile & { _isBinaryBase64?: boolean };
+
+function serializedByteSize(value: unknown): number {
+  // Blob measures UTF-8 exactly. JSON.stringify's length is UTF-16 code units, which undercounts
+  // by up to 3x on non-ASCII text — enough to push a "5MB" batch over the wire limit.
+  return new Blob([JSON.stringify(value)]).size;
+}
+
+/**
+ * Split files into batches under `cap` bytes, keeping every file whole.
+ *
+ * Batches by serialized size rather than file count because one image can outweigh a hundred
+ * pages. Always returns at least one batch: a push with no changed files still has to carry the
+ * project metadata and any deletions.
+ */
+export function batchFilesBySize<T extends { path: string }>(
+  files: T[],
+  cap: number = PUSH_BATCH_BYTES,
+  fileLimit: number = PUSH_FILE_LIMIT_BYTES
+): { batches: T[][]; oversized: string[] } {
+  const batches: T[][] = [];
+  const oversized: string[] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const file of files) {
+    const size = serializedByteSize(file);
+    if (size > fileLimit) {
+      oversized.push(file.path);
+      continue;
+    }
+    if (current.length > 0 && currentBytes + size > cap) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(file);
+    currentBytes += size;
+  }
+  if (current.length > 0) batches.push(current);
+  if (batches.length === 0) batches.push([]);
+
+  return { batches, oversized };
 }
 
 export interface SkillSyncResult extends SyncResult {
@@ -90,9 +162,13 @@ export interface ConnectionsListSyncResult extends SyncResult {
   connections?: CustomConnection[];
 }
 
-// Helper: Convert ArrayBuffer to base64 for JSON transport
-function serializeFileContent(file: VirtualFile): VirtualFile & { _isBinaryBase64?: boolean } {
-  if (file.content instanceof ArrayBuffer) {
+// Helper: Convert ArrayBuffer to base64 for JSON transport.
+// Exported because auto-sync pushes over its own transport: JSON.stringify turns an ArrayBuffer
+// into {}, and the push route recreates the server's files from what it receives, so skipping this
+// silently blanks every binary asset in the project. The tag check rather than `instanceof` is
+// what makes that true of content read back from IndexedDB as well; see `isArrayBuffer`.
+export function serializeFileContent(file: VirtualFile): VirtualFile & { _isBinaryBase64?: boolean } {
+  if (isArrayBuffer(file.content)) {
     const bytes = new Uint8Array(file.content);
     let binary = '';
     for (let i = 0; i < bytes.byteLength; i++) {
@@ -103,8 +179,10 @@ function serializeFileContent(file: VirtualFile): VirtualFile & { _isBinaryBase6
   return file;
 }
 
-// Helper: Convert base64 back to ArrayBuffer after JSON transport
-function deserializeFileContent(file: VirtualFile & { _isBinaryBase64?: boolean }): VirtualFile {
+// Helper: Convert base64 back to ArrayBuffer after JSON transport.
+// Exported for the same reason as serializeFileContent: auto-sync pulls over its own transport,
+// and writing the base64 string straight to the VFS turns every image and font into a text file.
+export function deserializeFileContent(file: VirtualFile & { _isBinaryBase64?: boolean }): VirtualFile {
   if (file._isBinaryBase64 && typeof file.content === 'string') {
     const binaryString = atob(file.content);
     const bytes = new Uint8Array(binaryString.length);
@@ -149,12 +227,12 @@ export class SyncManager {
    */
   async pushProject(project: Project): Promise<ProjectSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/projects')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/projects')}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ project }),
+        body: JSON.stringify({ project, baseRevision: project.revision ?? 0 }),
       });
 
       if (!response.ok) {
@@ -166,44 +244,17 @@ export class SyncManager {
       }
 
       const data = await response.json();
+      const revision = data.project?.revision ?? data.revision;
       return {
         success: true,
-        project: data.project,
+        project: data.project
+          ? { ...data.project, revision: typeof revision === 'number' ? revision : data.project.revision }
+          : { ...project, revision },
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
-      };
-    }
-  }
-
-  /**
-   * Pull all projects from server (SQLite -> IndexedDB)
-   */
-  async pullProjects(): Promise<ProjectListSyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/projects')}`, {
-        method: 'GET',
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        return {
-          success: false,
-          error: errorData.error || `HTTP ${response.status}`,
-        };
-      }
-
-      const data = await response.json();
-      return {
-        success: true,
-        projects: data.projects,
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -211,35 +262,54 @@ export class SyncManager {
   /**
    * Push files for a project to server (IndexedDB -> SQLite)
    */
-  async pushFiles(projectId: string, files: VirtualFile[]): Promise<FilesSyncResult> {
+  async pushFiles(
+    projectId: string,
+    files: VirtualFile[],
+    options?: { onProgress?: (progress: PushProgress) => void; baseRevision?: number }
+  ): Promise<FilesSyncResult> {
     try {
-      const serializedFiles = files.map(serializeFileContent);
-
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/files')}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ projectId, files: serializedFiles }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
+      const { batches, oversized } = batchFilesBySize(files.map(serializeFileContent));
+      if (oversized.length > 0) {
         return {
           success: false,
-          error: errorData.error || `HTTP ${response.status}`,
+          error: translator()('sync.tooLargeEncoded', { mb: Math.round(PUSH_FILE_LIMIT_BYTES / 1024 / 1024), files: oversized.join(', ') }),
         };
       }
 
-      const data = await response.json();
-      return {
-        success: true,
-        count: data.count,
-      };
+      let count = 0;
+      for (let i = 0; i < batches.length; i++) {
+        const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/files')}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          // Only the first batch clears the project's files; the rest add to what it wrote.
+          body: JSON.stringify({
+            projectId,
+            files: batches[i],
+            replace: i === 0,
+            baseRevision: options?.baseRevision ?? 0,
+          }),
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          return {
+            success: false,
+            error: errorData.error || `HTTP ${response.status}`,
+          };
+        }
+
+        const data = await response.json();
+        count += data.count ?? 0;
+        options?.onProgress?.({ batch: i + 1, batches: batches.length });
+      }
+
+      return { success: true, count };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -249,7 +319,7 @@ export class SyncManager {
    */
   async pullFiles(projectId: string): Promise<FilesListSyncResult> {
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${this.baseUrl}${this.getApiUrl('/sync/files')}?projectId=${encodeURIComponent(projectId)}`,
         {
           method: 'GET',
@@ -273,7 +343,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -283,21 +353,12 @@ export class SyncManager {
    */
   async pushProjectWithFiles(
     project: Project,
-    files: VirtualFile[]
+    files: VirtualFile[],
+    options?: { onProgress?: (progress: PushProgress) => void }
   ): Promise<SyncResult> {
-    // Push project metadata first
-    const projectResult = await this.pushProject(project);
-    if (!projectResult.success) {
-      return projectResult;
-    }
-
-    // Then push all files
-    const filesResult = await this.pushFiles(project.id, files);
-    if (!filesResult.success) {
-      return filesResult;
-    }
-
-    return { success: true };
+    // Same admitted path as a normal push. A separate metadata POST then /sync/files
+    // rewrite allowed a stale client to reset revision and replace newer files.
+    return this.pushSingleProject(project.id, project, files, options);
   }
 
   /**
@@ -310,56 +371,18 @@ export class SyncManager {
     project?: Project;
     files?: VirtualFile[];
   }> {
-    // Pull all projects and find the one we need
-    const projectsResult = await this.pullProjects();
-    if (!projectsResult.success || !projectsResult.projects) {
-      return {
-        success: false,
-        error: projectsResult.error || 'Failed to pull projects',
-      };
-    }
-
-    const project = projectsResult.projects.find((p) => p.id === projectId);
-    if (!project) {
-      return {
-        success: false,
-        error: `Project ${projectId} not found on server`,
-      };
-    }
-
-    // Pull files for the project
-    const filesResult = await this.pullFiles(projectId);
-    if (!filesResult.success) {
-      return {
-        success: false,
-        error: filesResult.error || 'Failed to pull files',
-      };
-    }
-
-    return {
-      success: true,
-      project,
-      files: filesResult.files || [],
-    };
-  }
-
-  /**
-   * Push single project to server (new API endpoint)
-   */
-  async pushSingleProject(projectId: string, project: Project, files: VirtualFile[]): Promise<ProjectSyncResult> {
+    // One request for the one project. This used to pull every project and pick this one out of
+    // the list, which meant downloading the whole `projects` table: measured at 2.69MB for 237
+    // projects, 74% of it base64 thumbnails nothing here reads. The per-project endpoint returns
+    // the project and its files together, so it also replaces the separate file request.
     try {
-      const serializedFiles = files.map(serializeFileContent);
-
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ project, files: serializedFiles }),
-      });
+      const response = await apiFetch(
+        `${this.baseUrl}${this.getApiUrl(`/sync/projects/${encodeURIComponent(projectId)}`)}`,
+        { method: 'GET' },
+      );
 
       if (!response.ok) {
-        const errorData = await response.json();
+        const errorData = await response.json().catch(() => ({}));
         return {
           success: false,
           error: errorData.error || `HTTP ${response.status}`,
@@ -367,16 +390,178 @@ export class SyncManager {
       }
 
       const data = await response.json();
+      if (!data.project) {
+        return { success: false, error: translator()('sync.notOnServer', { id: projectId }) };
+      }
+
       return {
         success: true,
         project: data.project,
+        // Same decoding the file endpoint used: binary content arrives base64 and has to become
+        // bytes again before it reaches the VFS.
+        files: (data.files || []).map(deserializeFileContent),
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
+  }
+
+  /**
+   * Fetch the server's file manifest for a project.
+   *
+   * `absent` is a 404, which is how a project the server has never seen reports itself.
+   * `unavailable` is anything else, and callers treat it as "cannot compute a delta" rather than
+   * as an error, so a push still has a path that does not depend on this endpoint. It carries the
+   * server's own message, because "Unauthorized" is the thing worth reading in a log and a
+   * generic failure line would replace it.
+   */
+  private async fetchManifest(projectId: string): Promise<
+    | { status: 'ok'; project: Project; files: FileManifestEntry[] }
+    | { status: 'absent' }
+    | { status: 'unavailable'; error: string }
+  > {
+    try {
+      const response = await apiFetch(
+        `${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}?manifest=1`,
+      );
+      if (response.status === 404) return { status: 'absent' };
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        return { status: 'unavailable', error: errorData.error || `HTTP ${response.status}` };
+      }
+      const data = await response.json() as { project: Project; files: FileManifestEntry[] };
+      return { status: 'ok', project: data.project, files: data.files };
+    } catch (error) {
+      return { status: 'unavailable', error: error instanceof Error ? error.message : translator()('sync.networkError') };
+    }
+  }
+
+  /**
+   * Send a push as a sequence of `partial: true` batches.
+   *
+   * Three things make this safe to interrupt, and all three are load-bearing:
+   *
+   * 1. **Only the last batch writes the project row** (`writeProject`). The route stores the row
+   *    with the client's `updatedAt`, so a batch that wrote it would move the server's timestamp
+   *    past the client's `lastSyncedAt` and the *next* batch of the same push would fail the
+   *    optimistic-concurrency check against itself. Holding the write to the end keeps the check
+   *    live — it still catches a real concurrent change — rather than forcing past it.
+   * 2. **Deletions ride with that last batch.** Until a push completes, the server's copy is
+   *    strictly additive, so a run that dies half way has lost nothing.
+   * 3. **The caller records `lastSyncedAt` only on success.** A partially applied push must keep
+   *    reading as un-synced, because that is what makes the retry a delta that resends the
+   *    remainder instead of a no-op.
+   */
+  private async pushBatches(
+    projectId: string,
+    project: Project,
+    serializedFiles: SerializedFile[],
+    deletedPaths: string[],
+    options?: { force?: boolean; onProgress?: (progress: PushProgress) => void }
+  ): Promise<ProjectSyncResult> {
+    const { batches, oversized } = batchFilesBySize(serializedFiles);
+    if (oversized.length > 0) {
+      return {
+        success: false,
+        error: translator()('sync.tooLargeEncoded', { mb: Math.round(PUSH_FILE_LIMIT_BYTES / 1024 / 1024), files: oversized.join(', ') }),
+      };
+    }
+
+    let lastProject: Project | undefined;
+    let base = project.revision ?? 0;
+    for (let i = 0; i < batches.length; i++) {
+      const isLast = i === batches.length - 1;
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project,
+          files: batches[i],
+          deletedPaths: isLast ? deletedPaths : [],
+          partial: true,
+          writeProject: isLast,
+          baseRevision: base,
+        }),
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        return {
+          success: false,
+          error: errorData.error || `HTTP ${response.status}`,
+          project: lastProject,
+        };
+      }
+
+      const data = await response.json();
+      const rev = typeof data.project?.revision === 'number' ? data.project.revision : data.revision;
+      lastProject = data.project
+        ? { ...data.project, ...(typeof rev === 'number' ? { revision: rev } : {}) }
+        : lastProject;
+      if (typeof rev === 'number') base = rev;
+      options?.onProgress?.({ batch: i + 1, batches: batches.length });
+    }
+
+    return { success: true, project: lastProject };
+  }
+
+  /**
+   * Push a project and all of its files to the server.
+   *
+   * `force` overwrites the server copy even when it has moved on since this client last synced.
+   * Reserved for an explicit push from Server Sync: the user is looking at the conflict and
+   * choosing to keep the local copy. Background syncs omit it so conflicts still surface.
+   *
+   * Sends every local file, so it is the first upload and the "make the server match my copy"
+   * button rather than a routine save. Files the server holds and this project no longer has are
+   * removed by path, which is the chunkable equivalent of the delete-all the route still supports
+   * for a `partial: false` push — a 129MB project cannot be one request, and that request would be
+   * silently truncated rather than refused.
+   */
+  async pushSingleProject(
+    projectId: string,
+    project: Project,
+    files: VirtualFile[],
+    options?: { force?: boolean; onProgress?: (progress: PushProgress) => void }
+  ): Promise<ProjectSyncResult> {
+    try {
+      return await this.pushAllFiles(projectId, project, files, await this.fetchManifest(projectId), options);
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
+      };
+    }
+  }
+
+  /**
+   * The body of `pushSingleProject`, taking the manifest as an argument so the delta path can hand
+   * over the one it already fetched instead of paying for a second round trip on a first upload.
+   */
+  private async pushAllFiles(
+    projectId: string,
+    project: Project,
+    files: VirtualFile[],
+    manifest: Awaited<ReturnType<SyncManager['fetchManifest']>>,
+    options?: { force?: boolean; onProgress?: (progress: PushProgress) => void }
+  ): Promise<ProjectSyncResult> {
+    // Without a manifest there is no way to know what the server holds that this project does
+    // not, and the route's `partial: false` delete-and-recreate cannot be split across requests —
+    // each batch would delete what the batch before it wrote. Reported rather than attempted: a
+    // manifest that cannot be read almost always means a POST would fail too.
+    if (manifest.status === 'unavailable') {
+      return { success: false, error: manifest.error };
+    }
+
+    const localPaths = new Set(files.map((file) => file.path));
+    const deletedPaths = manifest.status === 'ok'
+      ? manifest.files.filter((file) => !localPaths.has(file.path)).map((file) => file.path)
+      : [];
+
+    return this.pushBatches(projectId, project, files.map(serializeFileContent), deletedPaths, options);
   }
 
   /**
@@ -384,32 +569,35 @@ export class SyncManager {
    * first sync still sends the full project; later generations avoid sending
    * unchanged source and binary assets over the network.
    */
-  async pushProjectDelta(projectId: string, project: Project, files: VirtualFile[]): Promise<ProjectSyncResult> {
+  async pushProjectDelta(
+    projectId: string,
+    project: Project,
+    files: VirtualFile[],
+    options?: { onProgress?: (progress: PushProgress) => void }
+  ): Promise<ProjectSyncResult> {
     try {
-      const manifestResponse = await fetch(
-        `${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}?manifest=1`,
-      );
+      const manifest = await this.fetchManifest(projectId);
 
-      if (manifestResponse.status === 404) {
-        return this.pushSingleProject(projectId, project, files);
+      if (manifest.status === 'absent') {
+        // Everything is new, and there is nothing on the server to delete. Hand the manifest over
+        // rather than letting the full push fetch it again.
+        return this.pushAllFiles(projectId, project, files, manifest, options);
       }
-      if (!manifestResponse.ok) {
-        const errorData = await manifestResponse.json().catch(() => ({}));
-        return { success: false, error: errorData.error || `HTTP ${manifestResponse.status}` };
+      if (manifest.status === 'unavailable') {
+        return { success: false, error: manifest.error };
       }
 
-      const manifestData = await manifestResponse.json() as {
-        project: Project;
-        files: FileManifestEntry[];
-      };
-      const serverProject = manifestData.project;
+      const serverProject = manifest.project;
       const clientLastSynced = project.lastSyncedAt ? new Date(project.lastSyncedAt).getTime() : 0;
       const serverUpdated = new Date(serverProject.updatedAt).getTime();
+      // No force option here on purpose. A delta sends only the files that differ from the server's
+      // manifest, so forcing one would leave whatever the server gained meanwhile in place — the
+      // opposite of "keep my copy". Resolving a conflict goes through the full push instead.
       if (clientLastSynced > 0 && serverUpdated > clientLastSynced) {
         return { success: false, error: 'conflict' };
       }
 
-      const serverFiles = new Map(manifestData.files.map((file) => [file.path, file]));
+      const serverFiles = new Map(manifest.files.map((file) => [file.path, file]));
       const changedFiles = files.filter((file) => {
         const serverFile = serverFiles.get(file.path);
         if (!serverFile) return true;
@@ -417,7 +605,7 @@ export class SyncManager {
           || (serverFile.size ?? 0) !== (file.size ?? 0);
       });
       const localPaths = new Set(files.map((file) => file.path));
-      const deletedPaths = manifestData.files
+      const deletedPaths = manifest.files
         .filter((file) => !localPaths.has(file.path))
         .map((file) => file.path);
       const projectChanged = new Date(project.updatedAt).getTime() !== serverUpdated;
@@ -426,26 +614,15 @@ export class SyncManager {
         return { success: true, project: serverProject };
       }
 
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          project,
-          files: changedFiles.map(serializeFileContent),
-          deletedPaths,
-          partial: true,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        return { success: false, error: errorData.error || `HTTP ${response.status}` };
-      }
-
-      const data = await response.json();
-      return { success: true, project: data.project };
+      return await this.pushBatches(
+        projectId,
+        project,
+        changedFiles.map(serializeFileContent),
+        deletedPaths,
+        options
+      );
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -459,7 +636,7 @@ export class SyncManager {
     files?: VirtualFile[];
   }> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/projects/${projectId}`)}`, {
         method: 'GET',
       });
 
@@ -481,7 +658,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -495,7 +672,7 @@ export class SyncManager {
     projects?: Array<{ id: string; updatedAt: string }>;
   }> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/status')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/status')}`, {
         method: 'GET',
       });
 
@@ -515,7 +692,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -529,7 +706,7 @@ export class SyncManager {
    */
   async pullSkills(): Promise<SkillsListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/skills')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/skills')}`, {
         method: 'GET',
       });
 
@@ -549,7 +726,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -559,7 +736,7 @@ export class SyncManager {
    */
   async pushSkills(skills: Skill[]): Promise<SkillsListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/skills')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/skills')}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -585,7 +762,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -595,7 +772,7 @@ export class SyncManager {
    */
   async pullSkill(id: string): Promise<SkillSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/skills/${encodeURIComponent(id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/skills/${encodeURIComponent(id)}`)}`, {
         method: 'GET',
       });
 
@@ -615,7 +792,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -625,7 +802,7 @@ export class SyncManager {
    */
   async pushSkill(skill: Skill): Promise<SkillSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/skills/${encodeURIComponent(skill.id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/skills/${encodeURIComponent(skill.id)}`)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -650,33 +827,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
-      };
-    }
-  }
-
-  /**
-   * Delete a skill from server
-   */
-  async deleteSkillFromServer(id: string): Promise<SyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/skills/${encodeURIComponent(id)}`)}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        return {
-          success: false,
-          error: errorData.error || `HTTP ${response.status}`,
-        };
-      }
-
-      return { success: true };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -688,7 +839,7 @@ export class SyncManager {
   /** Pull all model templates from server */
   async pullModelTemplates(): Promise<ModelTemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/model-templates')}`, { method: 'GET' });
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/model-templates')}`, { method: 'GET' });
       if (!response.ok) {
         const errorData = await response.json();
         return { success: false, error: errorData.error || `HTTP ${response.status}` };
@@ -696,14 +847,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, modelTemplates: data.modelTemplates || [] };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Push multiple model templates to server */
   async pushModelTemplates(modelTemplates: ModelTemplate[]): Promise<ModelTemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/model-templates')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/model-templates')}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ modelTemplates }),
@@ -715,14 +866,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: data.success, created: data.created, updated: data.updated, error: data.errors?.join(', ') };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Pull a single model template from server */
   async pullModelTemplate(id: string): Promise<ModelTemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/model-templates/${encodeURIComponent(id)}`)}`, { method: 'GET' });
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/model-templates/${encodeURIComponent(id)}`)}`, { method: 'GET' });
       if (!response.ok) {
         const errorData = await response.json();
         return { success: false, error: errorData.error || `HTTP ${response.status}` };
@@ -730,14 +881,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, modelTemplate: data.modelTemplate };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Push a single model template to server */
   async pushModelTemplate(modelTemplate: ModelTemplate): Promise<ModelTemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/model-templates/${encodeURIComponent(modelTemplate.id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/model-templates/${encodeURIComponent(modelTemplate.id)}`)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ modelTemplate }),
@@ -749,21 +900,7 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, modelTemplate: data.modelTemplate, action: data.action };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
-    }
-  }
-
-  /** Delete a model template from server */
-  async deleteModelTemplateFromServer(id: string): Promise<SyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/model-templates/${encodeURIComponent(id)}`)}`, { method: 'DELETE' });
-      if (!response.ok) {
-        const errorData = await response.json();
-        return { success: false, error: errorData.error || `HTTP ${response.status}` };
-      }
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -774,7 +911,7 @@ export class SyncManager {
   /** Pull all interview templates from server */
   async pullInterviewTemplates(): Promise<InterviewTemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/interview-templates')}`, { method: 'GET' });
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/interview-templates')}`, { method: 'GET' });
       if (!response.ok) {
         const errorData = await response.json();
         return { success: false, error: errorData.error || `HTTP ${response.status}` };
@@ -782,14 +919,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, interviewTemplates: data.interviewTemplates || [] };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Push multiple interview templates to server */
   async pushInterviewTemplates(interviewTemplates: import('@/lib/interview/types').InterviewTemplate[]): Promise<InterviewTemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/interview-templates')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/interview-templates')}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ interviewTemplates }),
@@ -801,14 +938,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: data.success, created: data.created, updated: data.updated, error: data.errors?.join(', ') };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Pull a single interview template from server */
   async pullInterviewTemplate(id: string): Promise<InterviewTemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/interview-templates/${encodeURIComponent(id)}`)}`, { method: 'GET' });
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/interview-templates/${encodeURIComponent(id)}`)}`, { method: 'GET' });
       if (!response.ok) {
         const errorData = await response.json();
         return { success: false, error: errorData.error || `HTTP ${response.status}` };
@@ -816,14 +953,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, interviewTemplate: data.interviewTemplate };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Push a single interview template to server */
   async pushInterviewTemplate(interviewTemplate: import('@/lib/interview/types').InterviewTemplate): Promise<InterviewTemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/interview-templates/${encodeURIComponent(interviewTemplate.id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/interview-templates/${encodeURIComponent(interviewTemplate.id)}`)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ interviewTemplate }),
@@ -835,21 +972,7 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, interviewTemplate: data.interviewTemplate, action: data.action };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
-    }
-  }
-
-  /** Delete an interview template from server */
-  async deleteInterviewTemplateFromServer(id: string): Promise<SyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/interview-templates/${encodeURIComponent(id)}`)}`, { method: 'DELETE' });
-      if (!response.ok) {
-        const errorData = await response.json();
-        return { success: false, error: errorData.error || `HTTP ${response.status}` };
-      }
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -860,7 +983,7 @@ export class SyncManager {
   /** Pull all custom connections from server */
   async pullConnections(): Promise<ConnectionsListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/connections')}`, { method: 'GET' });
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/connections')}`, { method: 'GET' });
       if (!response.ok) {
         const errorData = await response.json();
         return { success: false, error: errorData.error || `HTTP ${response.status}` };
@@ -868,14 +991,14 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, connections: data.connections || [] };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
   /** Push a single custom connection to server */
   async pushConnection(connection: CustomConnection): Promise<ConnectionSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/connections/${encodeURIComponent(connection.id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/connections/${encodeURIComponent(connection.id)}`)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ connection }),
@@ -887,21 +1010,7 @@ export class SyncManager {
       const data = await response.json();
       return { success: true, connection: data.connection, action: data.action };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
-    }
-  }
-
-  /** Delete a custom connection from server */
-  async deleteConnectionFromServer(id: string): Promise<SyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/connections/${encodeURIComponent(id)}`)}`, { method: 'DELETE' });
-      if (!response.ok) {
-        const errorData = await response.json();
-        return { success: false, error: errorData.error || `HTTP ${response.status}` };
-      }
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -914,7 +1023,7 @@ export class SyncManager {
    */
   async pullTemplates(): Promise<TemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/templates')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/templates')}`, {
         method: 'GET',
       });
 
@@ -929,12 +1038,12 @@ export class SyncManager {
       const data = await response.json();
       return {
         success: true,
-        templates: data.templates || [],
+        templates: (data.templates || []).map((t: CustomTemplate) => ({ ...t, files: decodeTemplateFiles(t.files) })),
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -944,12 +1053,15 @@ export class SyncManager {
    */
   async pushTemplates(templates: CustomTemplate[]): Promise<TemplatesListSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/templates')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/templates')}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ templates }),
+        // Binary template files must be encoded: JSON.stringify turns an ArrayBuffer into {}.
+        body: JSON.stringify({
+          templates: templates.map((t) => ({ ...t, files: encodeTemplateFiles(t.files) })),
+        }),
       });
 
       if (!response.ok) {
@@ -970,7 +1082,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -980,7 +1092,7 @@ export class SyncManager {
    */
   async pullTemplate(id: string): Promise<TemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/templates/${encodeURIComponent(id)}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/templates/${encodeURIComponent(id)}`)}`, {
         method: 'GET',
       });
 
@@ -995,12 +1107,12 @@ export class SyncManager {
       const data = await response.json();
       return {
         success: true,
-        template: data.template,
+        template: data.template && { ...data.template, files: decodeTemplateFiles(data.template.files) },
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -1010,58 +1122,50 @@ export class SyncManager {
    */
   async pushTemplate(template: CustomTemplate): Promise<TemplateSyncResult> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/templates/${encodeURIComponent(template.id)}`)}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ template }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
+      // A template made from a project carries that project's whole file set, so it runs into the
+      // same request body limit a project push does. The first request stores the record with its
+      // first slice of files; the rest append to it.
+      const { batches, oversized } = batchFilesBySize(encodeTemplateFiles(template.files));
+      if (oversized.length > 0) {
         return {
           success: false,
-          error: errorData.error || `HTTP ${response.status}`,
+          error: translator()('sync.tooLargeEncoded', { mb: Math.round(PUSH_FILE_LIMIT_BYTES / 1024 / 1024), files: oversized.join(', ') }),
         };
       }
 
-      const data = await response.json();
+      let data: { template?: CustomTemplate; action?: 'created' | 'updated' } | undefined;
+      for (let i = 0; i < batches.length; i++) {
+        const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/templates/${encodeURIComponent(template.id)}`)}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            template: { ...template, files: batches[i] },
+            appendFiles: i > 0,
+          }),
+        });
+
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          return {
+            success: false,
+            error: errorData.error || `HTTP ${response.status}`,
+          };
+        }
+
+        data = await response.json();
+      }
+
       return {
         success: true,
-        template: data.template,
-        action: data.action,
+        template: data?.template && { ...data.template, files: decodeTemplateFiles(data.template.files) },
+        action: data?.action,
       };
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
-      };
-    }
-  }
-
-  /**
-   * Delete a template from server
-   */
-  async deleteTemplateFromServer(id: string): Promise<SyncResult> {
-    try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/templates/${encodeURIComponent(id)}`)}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        return {
-          success: false,
-          error: errorData.error || `HTTP ${response.status}`,
-        };
-      }
-
-      return { success: true };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }
@@ -1084,7 +1188,7 @@ export class SyncManager {
     }
   ): Promise<{ success: boolean; error?: string }> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/backend-features/${projectId}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/backend-features/${projectId}`)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(features || {
@@ -1102,7 +1206,7 @@ export class SyncManager {
 
       return { success: true };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -1112,7 +1216,7 @@ export class SyncManager {
    */
   async pullBackendFeatures(projectId: string): Promise<{ success: boolean; error?: string }> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl(`/sync/backend-features/${projectId}`)}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl(`/sync/backend-features/${projectId}`)}`, {
         method: 'GET',
       });
 
@@ -1175,12 +1279,12 @@ export class SyncManager {
         }
       } catch (writeError) {
         console.error('[SyncManager] Failed to write pulled backend features to IndexedDB:', writeError);
-        return { success: false, error: writeError instanceof Error ? writeError.message : 'Failed to write to IndexedDB' };
+        return { success: false, error: writeError instanceof Error ? writeError.message : 'Failed to write to IndexedDB' }; // i18n-ignore: the only caller discards the result
       }
 
       return { success: true };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Network error' };
+      return { success: false, error: error instanceof Error ? error.message : translator()('sync.networkError') };
     }
   }
 
@@ -1197,7 +1301,7 @@ export class SyncManager {
     data?: EnhancedSyncStatusResponse;
   }> {
     try {
-      const response = await fetch(`${this.baseUrl}${this.getApiUrl('/sync/status')}`, {
+      const response = await apiFetch(`${this.baseUrl}${this.getApiUrl('/sync/status')}`, {
         method: 'GET',
       });
 
@@ -1217,7 +1321,7 @@ export class SyncManager {
     } catch (error) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Network error',
+        error: error instanceof Error ? error.message : translator()('sync.networkError'),
       };
     }
   }

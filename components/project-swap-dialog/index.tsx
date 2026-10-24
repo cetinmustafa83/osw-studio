@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { useTranslations } from 'next-intl';
 import {
   Dialog,
   DialogContent,
@@ -10,12 +11,11 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/switch';
-import { Label } from '@/components/ui/label';
 import {
   Loader2, AlertTriangle, Plus, Minus, RefreshCw, Key,
   Code2, Wrench, Clock,
 } from 'lucide-react';
+import { apiFetch } from '@/lib/api/backend-status';
 
 interface SwapDiff {
   edgeFunctions: { added: string[]; removed: string[]; changed: string[] };
@@ -33,7 +33,8 @@ interface ProjectSwapDialogProps {
   currentProjectId: string;
   newProjectId: string;
   newProjectName: string;
-  onSwapComplete: () => void;
+  /** The swap is confirmed: the settings save carries on, and the live site changes on republish. */
+  onConfirm: () => void;
   workspaceId?: string;
 }
 
@@ -45,14 +46,17 @@ export function ProjectSwapDialog({
   currentProjectId,
   newProjectId,
   newProjectName,
-  onSwapComplete,
+  onConfirm,
   workspaceId,
 }: ProjectSwapDialogProps) {
+  const tb = useTranslations('backend');
+  const tc = useTranslations('common');
+  const tid = useTranslations('importDialog');
+  const tt = useTranslations('tooltips');
   const apiBase = workspaceId ? `/api/w/${workspaceId}` : '/api';
   const [diff, setDiff] = useState<SwapDiff | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [swapping, setSwapping] = useState(false);
 
   useEffect(() => {
     if (isOpen && newProjectId !== currentProjectId) {
@@ -64,41 +68,19 @@ export function ProjectSwapDialog({
     try {
       setLoading(true);
       setError(null);
-      const res = await fetch(
+      const res = await apiFetch(
         `${apiBase}/deployments/${deploymentId}/swap-project?projectId=${encodeURIComponent(newProjectId)}`
       );
       if (!res.ok) {
         const data = await res.json();
-        throw new Error(data.error || 'Failed to analyze swap');
+        throw new Error(data.error || tb('analyzeSwapFailed'));
       }
       const data = await res.json();
       setDiff(data.diff);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to analyze swap');
+      setError(err instanceof Error ? err.message : tb('analyzeSwapFailed'));
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleSwap = async () => {
-    try {
-      setSwapping(true);
-      setError(null);
-      const res = await fetch(`${apiBase}/deployments/${deploymentId}/swap-project`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: newProjectId }),
-      });
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || 'Failed to swap project');
-      }
-      onSwapComplete();
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to swap project');
-    } finally {
-      setSwapping(false);
     }
   };
 
@@ -112,10 +94,9 @@ export function ProjectSwapDialog({
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Swap Source Project</DialogTitle>
+          <DialogTitle>{tb('swapTitle')}</DialogTitle>
           <DialogDescription>
-            Change &ldquo;{deploymentName}&rdquo; to use &ldquo;{newProjectName}&rdquo; as its source project.
-            This will rebuild the deployment with the new project&apos;s files and backend features.
+            {tb('swapDesc', { deployment: deploymentName, project: newProjectName })}
           </DialogDescription>
         </DialogHeader>
 
@@ -123,7 +104,7 @@ export function ProjectSwapDialog({
           {loading && (
             <div className="flex items-center justify-center py-8">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-              <span className="ml-2 text-sm text-muted-foreground">Analyzing changes...</span>
+              <span className="ml-2 text-sm text-muted-foreground">{tb('analyzingChanges')}</span>
             </div>
           )}
 
@@ -138,14 +119,14 @@ export function ProjectSwapDialog({
             <div className="space-y-4">
               {isEmpty && (
                 <p className="text-sm text-muted-foreground">
-                  No backend feature changes detected. The deployment will be rebuilt with the new project&apos;s files.
+                  {tb('noBackendChanges')}
                 </p>
               )}
 
               {/* Edge Functions diff */}
               <DiffSection
                 icon={<Code2 className="h-4 w-4" />}
-                title="Edge Functions"
+                title={tb('edgeFunctions')}
                 added={diff.edgeFunctions.added}
                 removed={diff.edgeFunctions.removed}
                 changed={diff.edgeFunctions.changed}
@@ -154,7 +135,7 @@ export function ProjectSwapDialog({
               {/* Server Functions diff */}
               <DiffSection
                 icon={<Wrench className="h-4 w-4" />}
-                title="Server Functions"
+                title={tid('serverFunctions')}
                 added={diff.serverFunctions.added}
                 removed={diff.serverFunctions.removed}
                 changed={diff.serverFunctions.changed}
@@ -165,7 +146,7 @@ export function ProjectSwapDialog({
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <Key className="h-4 w-4" />
-                    Secrets
+                    {tb('secretsTitle')}
                   </div>
                   <div className="pl-6 space-y-1 text-sm">
                     {diff.secrets.added.map(name => (
@@ -180,7 +161,7 @@ export function ProjectSwapDialog({
                     ))}
                     {diff.secrets.overlapping.map(name => (
                       <div key={name} className="flex items-center gap-1 text-yellow-600">
-                        <RefreshCw className="h-3 w-3" /> {name} (values will be replaced)
+                        <RefreshCw className="h-3 w-3" /> {tb('secretValueReplaced', { name })}
                       </div>
                     ))}
                   </div>
@@ -190,7 +171,7 @@ export function ProjectSwapDialog({
               {/* Scheduled Functions diff */}
               <DiffSection
                 icon={<Clock className="h-4 w-4" />}
-                title="Scheduled Functions"
+                title={tt('scheduledFunctions')}
                 added={diff.scheduledFunctions.added}
                 removed={diff.scheduledFunctions.removed}
                 changed={diff.scheduledFunctions.changed}
@@ -200,7 +181,7 @@ export function ProjectSwapDialog({
                 <div className="flex items-start gap-2 p-3 bg-yellow-50 dark:bg-yellow-950 border border-yellow-200 dark:border-yellow-800 rounded-lg">
                   <AlertTriangle className="h-4 w-4 text-yellow-600 dark:text-yellow-400 mt-0.5 shrink-0" />
                   <p className="text-sm text-yellow-800 dark:text-yellow-200">
-                    Some backend features will be removed or replaced. Analytics data will be preserved.
+                    {tb('swapConflictWarning')}
                   </p>
                 </div>
               )}
@@ -209,22 +190,15 @@ export function ProjectSwapDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={swapping}>
-            Cancel
+          <Button variant="outline" onClick={onClose}>
+            {tc('actions.cancel')}
           </Button>
           <Button
-            onClick={handleSwap}
-            disabled={loading || swapping || !!error}
+            onClick={onConfirm}
+            disabled={loading || !!error}
             variant={diff?.hasConflicts ? 'destructive' : 'default'}
           >
-            {swapping ? (
-              <>
-                <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                Swapping...
-              </>
-            ) : (
-              'Swap & Republish'
-            )}
+            {tb('swapConfirm')}
           </Button>
         </DialogFooter>
       </DialogContent>

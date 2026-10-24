@@ -111,6 +111,105 @@ function defaultConfig(overrides?: Partial<AgentLoopConfig>): AgentLoopConfig {
 // --- Tests ---
 
 describe('AgentLoop', () => {
+  it('stops for the user when an incomplete status comes with a message and no work', async () => {
+    // A turn with a message and no tool calls did no work and addressed the user: a question. The
+    // loop used to carry on, which re-prompts the model with nothing new — one run asked which
+    // company to build for, was continued, and invented a company to build a whole site for.
+    const statusCall: ToolCall = {
+      id: 'tc1',
+      type: 'function',
+      function: {
+        name: 'bash',
+        arguments:
+          '{"command":"status --task \\"Understand a company\\" --done \\"asked which company\\" --remaining \\"awaiting the company name\\" --incomplete"}',
+      },
+    };
+
+    const provider = createMockProvider([
+      { content: '', toolCalls: [statusCall] },
+      { content: 'Which company would you like me to build a site for?' },
+      { content: 'No name came through, so I will invent one.' },
+    ]);
+
+    const results = new Map([
+      [
+        'tc1',
+        {
+          tool_call_id: 'tc1',
+          content: 'Status recorded.',
+          success: true,
+          signals: {
+            statusResult: {
+              task: 'Understand a company',
+              done: 'asked which company',
+              remaining: 'awaiting the company name',
+              complete: false,
+              hasExplicitFlag: true,
+            },
+          },
+        } as ToolResult,
+      ],
+    ]);
+
+    const loop = new AgentLoop({
+      config: defaultConfig(),
+      provider,
+      executor: createMockExecutor(results),
+      context: createMockContext(),
+      progress: createMockProgress(),
+      cost: createMockCost(),
+    });
+
+    const result = await loop.run('Understand a company');
+
+    expect(result.exitReason).toBe('awaiting_user');
+    // The third response is the invention. Stopping means it is never requested.
+    expect(provider.call).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps working when an incomplete status carries no message', async () => {
+    // Reporting progress mid-task is not a hand-back: there is nothing addressed to the user, so
+    // the run must not stall waiting for input it does not need.
+    const statusCall: ToolCall = {
+      id: 'tc1',
+      type: 'function',
+      function: { name: 'bash', arguments: '{"command":"status --remaining \\"more to do\\" --incomplete"}' },
+    };
+    const doneCall: ToolCall = {
+      id: 'tc2',
+      type: 'function',
+      function: { name: 'bash', arguments: '{"command":"status --remaining \\"none\\" --complete"}' },
+    };
+
+    const provider = createMockProvider([
+      { content: '', toolCalls: [statusCall] },
+      { content: '' },
+      { content: '', toolCalls: [doneCall] },
+      { content: 'Finished.' },
+    ]);
+
+    const results = new Map([
+      ['tc1', { tool_call_id: 'tc1', content: 'Status recorded.', success: true,
+        signals: { statusResult: { task: 't', done: 'd', remaining: 'more to do', complete: false, hasExplicitFlag: true } } } as ToolResult],
+      ['tc2', { tool_call_id: 'tc2', content: 'Status recorded.', success: true,
+        signals: { statusComplete: true, statusResult: { task: 't', done: 'd', remaining: 'none', complete: true, hasExplicitFlag: true } } } as ToolResult],
+    ]);
+
+    const loop = new AgentLoop({
+      config: defaultConfig(),
+      provider,
+      executor: createMockExecutor(results),
+      context: createMockContext(),
+      progress: createMockProgress(),
+      cost: createMockCost(),
+    });
+
+    const result = await loop.run('Do the thing');
+
+    // Ran to completion rather than stalling: the incomplete status carried the run forward.
+    expect(result.exitReason).toBe('status_complete_post_tool');
+  });
+
   it('completes when model returns statusComplete signal', async () => {
     // 1. Provider returns a tool call, 2. Provider returns text (after status signal)
     const toolCall: ToolCall = {
@@ -377,15 +476,14 @@ describe('AgentLoop', () => {
     expect(result.success).toBe(true);
   });
 
-  it('handles provider error via onPausableError with continue', async () => {
+  it('resends without feedback when onProviderError answers retry', async () => {
+    // A provider failure says nothing about the model's approach, so the model is not told to try
+    // something different; the same request just goes out again.
     let callCount = 0;
     const provider: ProviderAdapter = {
       call: vi.fn(async () => {
         callCount++;
-        if (callCount === 1) {
-          throw new Error('Rate limited');
-        }
-        // Second call succeeds with a tool call that signals complete
+        if (callCount === 1) throw new Error('Model busy');
         return {
           content: '',
           toolCalls: [{
@@ -399,34 +497,27 @@ describe('AgentLoop', () => {
       getProvider: () => 'test-provider',
       supportsTools: () => true,
     };
-
-    const onPausableError = vi.fn(async () => 'continue' as const);
-
     const toolResult: ToolResult = {
       tool_call_id: 'tc1',
       content: 'Status recorded.',
       success: true,
       signals: { statusComplete: true, statusResult: { task: 'x', done: 'x', remaining: 'none', complete: true, hasExplicitFlag: true } },
     };
-    const results = new Map([['tc1', toolResult]]);
-    const executor = createMockExecutor(results);
     const context = createMockContext();
-    const progress = createMockProgress();
-    const cost = createMockCost();
-    const config = defaultConfig({ onPausableError });
-
     const loop = new AgentLoop({
-      config,
+      config: defaultConfig({ onProviderError: vi.fn(async () => 'retry' as const) }),
       provider,
-      executor,
+      executor: createMockExecutor(new Map([['tc1', toolResult]])),
       context,
-      progress,
-      cost,
+      progress: createMockProgress(),
+      cost: createMockCost(),
     });
 
     const result = await loop.run('Do it');
-    expect(onPausableError).toHaveBeenCalledTimes(1);
     expect(result.success).toBe(true);
+    expect(callCount).toBe(2);
+    const added = (context.addUserMessage as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(added.some((m) => m.includes('Model busy'))).toBe(false);
   });
 
   it('explore agent exits immediately without needing status', async () => {
@@ -456,7 +547,7 @@ describe('AgentLoop', () => {
     expect(events).not.toContain('nudge');
   });
 
-  it('handles onPausableError returning stop', async () => {
+  it('handles onProviderError returning stop', async () => {
     const provider: ProviderAdapter = {
       call: vi.fn(async () => {
         throw new Error('Fatal error');
@@ -466,11 +557,11 @@ describe('AgentLoop', () => {
       supportsTools: () => true,
     };
 
-    const onPausableError = vi.fn(async () => 'stop' as const);
+    const onProviderError = vi.fn(async () => 'stop' as const);
     const context = createMockContext();
     const progress = createMockProgress();
     const cost = createMockCost();
-    const config = defaultConfig({ onPausableError });
+    const config = defaultConfig({ onProviderError });
 
     const loop = new AgentLoop({
       config,
@@ -482,7 +573,7 @@ describe('AgentLoop', () => {
     });
 
     const result = await loop.run('Do it');
-    expect(onPausableError).toHaveBeenCalledTimes(1);
+    expect(onProviderError).toHaveBeenCalledTimes(1);
     expect(result.success).toBe(false);
     expect(result.summary).toContain('error');
   });

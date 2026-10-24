@@ -6,6 +6,7 @@
 import { ToolDefinition, ToolCall } from './types';
 import { getActiveVFS } from '@/lib/vfs';
 import { vfsShell } from '@/lib/vfs/cli-shell';
+import { alwaysWriteCommands } from '@/lib/vfs/shell-commands';
 import { logger } from '../utils';
 import { checkWriteScope } from './write-scope';
 import {
@@ -16,6 +17,8 @@ import { scriptRunner } from '@/lib/scripting/script-runner';
 import type { ScriptRuntime } from '@/lib/scripting/types';
 import { classifyGateKey, needsApproval, capabilityLabel, type ApprovalRequest, type ApprovalOutcome } from './permissions';
 import { configManager } from '@/lib/config/storage';
+import { apiFetch } from '@/lib/api/backend-status';
+import { readWorkspaceCookie } from '@/lib/web/workspace-cookie';
 
 export type ToolId = 'bash';
 
@@ -81,6 +84,15 @@ export interface ToolExecutionContext {
    *  Threaded to the shell so whole-chunk writes can be checked against the agent's
    *  last full read. Absent on callers that don't track it (guard disabled). */
   readVersions?: Map<string, number>;
+  /** Delegate a build to the browser (server-side generation only). */
+  onBuildRequested?: () => Promise<{ success: boolean; errors?: string[] }>;
+  /** Delegate a web search to the browser (server-side generation only). */
+  onSearchRequested?: (args: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  /** Server-side generation: instead of prompting (no UI), a gated command emits
+   *  `approval_required` and pauses the run (awaiting_user). The user approves/denies
+   *  when they return, which restarts the task. Browser runs leave this unset and use
+   *  the held-promise `onApprovalNeeded` prompt instead. */
+  pauseForApproval?: boolean;
 }
 
 interface RegisteredTool {
@@ -452,6 +464,18 @@ export async function checkCommandPermission(
   const overrides = context.permissionOverrides ?? configManager.getPermissionOverrides();
   if (!needsApproval(gateKey, mode, overrides)) return { allowed: true };
 
+  // Server-side generation: no live UI. Emit `approval_required` (which the tool executor
+  // turns into an awaiting_user pause) and decline this attempt. The client shows a persisted
+  // Allow/Deny prompt; the user's choice restarts the task with the decision applied.
+  if (context.pauseForApproval) {
+    const command = cmdArray.join(' ');
+    context.onProgress?.('approval_required', { gateKey, command, capabilityLabel: capabilityLabel(gateKey) });
+    return {
+      allowed: false,
+      reason: `Paused: awaiting your approval for ${capabilityLabel(gateKey)} ("${cmdArray[0]}"). The task will continue once you allow or deny it — do not retry.`,
+    };
+  }
+
   // Gated but no interactive UI -> allow (cannot prompt, must not hang).
   if (!context.onApprovalNeeded) return { allowed: true };
 
@@ -463,9 +487,31 @@ export async function checkCommandPermission(
 
   if (outcome === 'always') configManager.setPermissionOverride(gateKey, 'allow');
   if (outcome === 'deny') {
-    return { allowed: false, reason: `permission denied by user: ${cmdArray[0]}. Do not retry; continue without it.` };
+    // In server-side generation there is no UI to prompt, so the runner's callback declines
+    // automatically — do not blame the user, and name the capability so the reason is actionable.
+    return { allowed: false, reason: `${capabilityLabel(gateKey)} is not available for "${cmdArray[0]}" here (declined). Do not retry; continue without it.` };
   }
   return { allowed: true };
+}
+
+/**
+ * The stages of a pipeline, so each can be checked as the separate command the shell runs it as.
+ * A command with no `|` is a single stage, which is why every caller can use this unconditionally.
+ */
+function pipelineStages(cmdArray: string[]): string[][] {
+  if (!cmdArray.includes('|')) return [cmdArray];
+  const stages: string[][] = [];
+  let current: string[] = [];
+  for (const token of cmdArray) {
+    if (token === '|') {
+      if (current.length > 0) stages.push(current);
+      current = [];
+    } else {
+      current.push(token);
+    }
+  }
+  if (current.length > 0) stages.push(current);
+  return stages;
 }
 
 async function executeShellSegment(
@@ -477,21 +523,29 @@ async function executeShellSegment(
   const command = cmdArray[0];
   if (!command) return 'Error: empty command';
 
-  const permission = await checkCommandPermission(cmdArray, context);
-  if (!permission.allowed) {
-    return permission.reason;
-  }
+  // A pipeline is one command here and several in the shell, which splits on `|` and runs each
+  // stage. Gating only `cmdArray` read the first stage and let every later one through, so
+  // `ls / | rm /file` wrote under a read-only grant. Each stage is checked as its own command.
+  for (const stage of pipelineStages(cmdArray)) {
+    const stageCommand = stage[0];
+    if (!stageCommand) continue;
 
-  // Block write operations in read-only mode
-  if (context.isReadOnly && isWriteOperation(cmdArray)) {
-    return `Error: Write operations are disabled in read-only mode. "${command}" is not allowed.`;
-  }
+    const permission = await checkCommandPermission(stage, context);
+    if (!permission.allowed) {
+      return permission.reason;
+    }
 
-  // Enforce per-agent write scope (reads unrestricted; writes confined to a directory)
-  if (context.writeScope) {
-    const scopeCheck = checkWriteScope(cmdArray, context.writeScope);
-    if (!scopeCheck.allowed) {
-      return `Error: ${scopeCheck.reason}.`;
+    // Block write operations in read-only mode
+    if (context.isReadOnly && isWriteOperation(stage)) {
+      return `Error: Write operations are disabled in read-only mode. "${stageCommand}" is not allowed.`;
+    }
+
+    // Enforce per-agent write scope (reads unrestricted; writes confined to a directory)
+    if (context.writeScope) {
+      const scopeCheck = checkWriteScope(stage, context.writeScope);
+      if (!scopeCheck.allowed) {
+        return `Error: ${scopeCheck.reason}.`;
+      }
     }
   }
 
@@ -605,11 +659,10 @@ async function executeShellSegment(
 
   if (serverCommands.includes(command) && deploymentId) {
     try {
-      // Use workspace-scoped URL if in server mode with a workspace cookie
-      const isServerMode = process.env.NEXT_PUBLIC_SERVER_MODE === 'true';
-      const wsMatch = isServerMode && typeof document !== 'undefined' && document.cookie.match(/osw_workspace=([^;]+)/);
-      const shellUrl = wsMatch ? `/api/w/${wsMatch[1]}/shell/execute` : '/api/shell/execute';
-      const response = await fetch(shellUrl, {
+      // The route is workspace-scoped; without a selected workspace there is nowhere to send it.
+      const workspaceId = process.env.NEXT_PUBLIC_SERVER_MODE === 'true' ? readWorkspaceCookie() : undefined;
+      if (!workspaceId) return `Error: ${command} needs a workspace selected in Server Mode`; // i18n-ignore: returned to the agent
+      const response = await apiFetch(`/api/w/${encodeURIComponent(workspaceId)}/bash/execute`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deploymentId, cmd: cmdArray })
@@ -628,7 +681,7 @@ async function executeShellSegment(
         return `Error: ${result.stderr || 'Command failed'}`;
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Server request failed';
+      const message = error instanceof Error ? error.message : 'Server request failed'; // i18n-ignore: returned to the agent
       return `Error: ${message}`;
     }
   }
@@ -644,6 +697,8 @@ async function executeShellSegment(
     onProgress: context.onProgress,
     generateImage: context.generateImage,
     readVersions: context.readVersions,
+    onBuildRequested: context.onBuildRequested,
+    onSearchRequested: context.onSearchRequested,
   });
 
   // Refresh server context if shell command modified .server/ files
@@ -721,11 +776,15 @@ function unescapeHtmlEntities(cmd: string): string {
 export function parseBashCommand(cmdStr: string): string[] {
   const args: string[] = [];
   const wasQuoted: boolean[] = [];
+  // Offset in each token just past its final closing quote. Everything from there on was typed
+  // unquoted, so it is the only part an operator may be split out of.
+  const quotedEnds: number[] = [];
   let current = '';
   let inQuotes = false;
   let quoteChar = '';
   let escaped = false;
   let argWasQuoted = false;
+  let quotedEnd = 0;
 
   for (let i = 0; i < cmdStr.length; i++) {
     const char = cmdStr[i];
@@ -740,6 +799,7 @@ export function parseBashCommand(cmdStr: string): string[] {
       if (char === quoteChar) {
         inQuotes = false;
         quoteChar = '';
+        quotedEnd = current.length;
       } else if (quoteChar === '"' && char === '\\') {
         // Double quotes: only \" and \\ are escape sequences; other backslashes are literal
         const next = cmdStr[i + 1];
@@ -765,8 +825,10 @@ export function parseBashCommand(cmdStr: string): string[] {
         if (current.length > 0 || argWasQuoted) {
           args.push(current);
           wasQuoted.push(argWasQuoted);
+          quotedEnds.push(quotedEnd);
           current = '';
           argWasQuoted = false;
+          quotedEnd = 0;
         }
       } else {
         current += char;
@@ -777,10 +839,94 @@ export function parseBashCommand(cmdStr: string): string[] {
   if (current.length > 0 || argWasQuoted) {
     args.push(current);
     wasQuoted.push(argWasQuoted);
+    quotedEnds.push(quotedEnd);
   }
 
+  const split = splitOperatorTokens(args, wasQuoted, quotedEnds);
+
   // Expand brace patterns like {a,b,c} — but not inside quoted arguments (matches bash behavior)
-  return expandBraces(args, wasQuoted);
+  return expandBraces(split.args, split.wasQuoted);
+}
+
+/** `;`, `&&`, `||` and `|`, longest first so `||` is not read as two pipes. */
+const OPERATOR_SPLIT_RE = /(\|\||&&|;|\|)/;
+
+/**
+ * A glued output redirect: `ls>out.txt`, `cat a>>b`.
+ *
+ * The operator must be followed by something a filename can start with. That lookahead is what
+ * keeps `-->` intact — a trailing `>` with no target is not a redirect, and HTML written without
+ * quotes is far more common here than a redirect someone forgot to space out.
+ */
+const GLUED_REDIRECT_RE = /(>>|>)(?=[\w./~])/;
+
+/** `2>`, `1>>`, `&>`, `2>/dev/null`, `2>&1` — stripBashRedirects matches these whole, so leave them. */
+const FD_REDIRECT_RE = /^(?:0|1|2|&)>>?/;
+
+/** Tokens carrying a `<` are treated as content, not redirection: `<p>hi</p>` must survive intact. */
+function canSplitRedirect(token: string): boolean {
+  return !token.includes('<') && !FD_REDIRECT_RE.test(token) && GLUED_REDIRECT_RE.test(token);
+}
+
+/**
+ * Separate control operators that were written without surrounding spaces.
+ *
+ * Everything downstream detects operators by whole-token equality, so `head -c 600; echo` left
+ * `600;` as one token and the `;` was never seen — the pipe splitter then swallowed the rest of
+ * the line and the last bare word became the command's file argument. Unquoted operators are
+ * separators in bash regardless of spacing, so splitting here matches the shell being imitated.
+ *
+ * Quoted arguments are left alone: `echo "a;b"` is one literal argument, as in bash.
+ */
+function splitOperatorTokens(
+  args: string[],
+  wasQuoted: boolean[],
+  quotedEnds: number[]
+): { args: string[]; wasQuoted: boolean[] } {
+  const outArgs: string[] = [];
+  const outQuoted: boolean[] = [];
+  const isOperator = (s: string) => s === ';' || s === '&&' || s === '||' || s === '|';
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    // Only the run after the last closing quote is eligible. Testing the whole token treated
+    // `echo '---'; date` as one quoted argument, so the `;` never became an operator and `date`
+    // was swallowed as an argument to echo.
+    const qEnd = quotedEnds[i] ?? 0;
+    const head = token.slice(0, qEnd);
+    const tail = token.slice(qEnd);
+    if (!OPERATOR_SPLIT_RE.test(tail) && !canSplitRedirect(tail)) {
+      outArgs.push(token);
+      outQuoted.push(wasQuoted[i]);
+      continue;
+    }
+
+    const pieces: string[] = [];
+    for (const chained of tail.split(OPERATOR_SPLIT_RE)) {
+      if (chained === '') continue;
+      const split = canSplitRedirect(chained) ? chained.split(GLUED_REDIRECT_RE) : [chained];
+      for (const piece of split) {
+        if (piece !== '') pieces.push(piece);
+      }
+    }
+
+    // The quoted run belongs to whatever came before the first operator: its own argument when
+    // the tail opens with one (`'---';`), otherwise glued to the first piece (`'q'x;y` → `qx`).
+    if (head) {
+      if (pieces.length === 0 || isOperator(pieces[0])) {
+        outArgs.push(head);
+        outQuoted.push(true);
+      } else {
+        pieces[0] = head + pieces[0];
+      }
+    }
+    for (const piece of pieces) {
+      outArgs.push(piece);
+      outQuoted.push(head !== '' && piece.startsWith(head));
+    }
+  }
+
+  return { args: outArgs, wasQuoted: outQuoted };
 }
 
 /**
@@ -819,10 +965,8 @@ function expandBraces(args: string[], wasQuoted?: boolean[]): string[] {
 function isWriteOperation(cmd: string[]): boolean {
   if (!cmd || cmd.length === 0) return false;
 
-  const writeCommands = ['mkdir', 'rm', 'rmdir', 'mv', 'cp', 'touch', 'ss'];
-
-  // Check if the command is a known write operation
-  if (writeCommands.includes(cmd[0])) {
+  // From the command registry, so a new writing command is gated here without a second edit.
+  if (alwaysWriteCommands().has(cmd[0])) {
     return true;
   }
 

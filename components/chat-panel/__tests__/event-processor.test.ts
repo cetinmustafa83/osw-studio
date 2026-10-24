@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { EventProcessor, classifyBashCommand } from '../event-processor';
+import { EventProcessor } from '../event-processor';
 import type { DebugEvent } from '@/lib/stores/types';
 
 let idCounter = 0;
@@ -472,82 +472,6 @@ describe('EventProcessor', () => {
   });
 });
 
-describe('classifyBashCommand', () => {
-  it('returns bash for undefined', () => {
-    expect(classifyBashCommand(undefined)).toBe('bash');
-  });
-
-  it('returns agent for agent commands', () => {
-    expect(classifyBashCommand('agent explore "find auth"')).toBe('agent');
-  });
-
-  it('returns agent for delegate commands (backward compat)', () => {
-    expect(classifyBashCommand('delegate explore "find auth"')).toBe('agent');
-  });
-
-  it('returns status for status command', () => {
-    expect(classifyBashCommand('status')).toBe('status');
-  });
-
-  it('returns status for build command', () => {
-    expect(classifyBashCommand('build')).toBe('status');
-  });
-
-  it('returns write for cat with redirect', () => {
-    expect(classifyBashCommand('cat > /file.txt')).toBe('write');
-    expect(classifyBashCommand('cat >/file.txt')).toBe('write');
-    expect(classifyBashCommand('cat file.txt > /out.txt')).toBe('write');
-  });
-
-  it('returns write for heredoc', () => {
-    expect(classifyBashCommand('cat <<EOF')).toBe('write');
-    expect(classifyBashCommand("tee /file.txt <<-'HEREDOC'")).toBe('write');
-  });
-
-  it('returns write for sed -i', () => {
-    expect(classifyBashCommand('sed -i "s/old/new/g" file.txt')).toBe('write');
-  });
-
-  it('returns write for ss', () => {
-    expect(classifyBashCommand("ss /file.txt << 'EOF'")).toBe('write');
-  });
-
-  it('returns write for file-mutating commands', () => {
-    expect(classifyBashCommand('mkdir -p /src')).toBe('write');
-    expect(classifyBashCommand('touch /file.txt')).toBe('write');
-    expect(classifyBashCommand('rm /file.txt')).toBe('write');
-    expect(classifyBashCommand('mv /a.txt /b.txt')).toBe('write');
-    expect(classifyBashCommand('cp /a.txt /b.txt')).toBe('write');
-  });
-
-  it('returns write for echo with redirect', () => {
-    expect(classifyBashCommand('echo "hello" >> /file.txt')).toBe('write');
-    expect(classifyBashCommand('echo "hello" > /file.txt')).toBe('write');
-  });
-
-  it('returns bash for read-only commands', () => {
-    expect(classifyBashCommand('ls -la')).toBe('bash');
-    expect(classifyBashCommand('cat /file.txt')).toBe('bash');
-    expect(classifyBashCommand('grep -r "pattern" /src')).toBe('bash');
-  });
-
-  it('returns bash for cat with stderr redirect (not a write)', () => {
-    expect(classifyBashCommand('cat /file.txt 2>/dev/null')).toBe('bash');
-    expect(classifyBashCommand('cat /index.html && echo "---" && cat /src/App.tsx 2>/dev/null')).toBe('bash');
-  });
-
-  it('returns bash for echo without file redirect', () => {
-    expect(classifyBashCommand('echo "---"')).toBe('bash');
-    expect(classifyBashCommand('echo "hello"')).toBe('bash');
-  });
-
-  it('handles array input', () => {
-    expect(classifyBashCommand(['agent', 'task', '"prompt"'])).toBe('agent');
-    expect(classifyBashCommand(['delegate', 'task', '"prompt"'])).toBe('agent');
-    expect(classifyBashCommand(['ls', '-la'])).toBe('bash');
-  });
-});
-
 describe('reasoning accumulation', () => {
   let proc: EventProcessor;
 
@@ -960,7 +884,7 @@ describe('conversation_message role=tool status transition', () => {
     expect(toolItem!.data.result).toBe('test');
   });
 
-  it('does not regress a completed tool back to completed (no-op on already completed)', () => {
+  it('keeps status completed when conversation_message arrives for an already-completed tool', () => {
     const events = [
       userMsg('list'),
       evt('toolCalls', {
@@ -978,7 +902,6 @@ describe('conversation_message role=tool status transition', () => {
     const turns = proc.process(events);
     const toolItem = turns[0].items.find(i => i.type === 'tool');
     expect(toolItem!.data.status).toBe('completed');
-    // Result gets updated since conversation_message sets it unconditionally
     expect(toolItem!.data.result).toBe('new result from conversation');
   });
 });
@@ -999,5 +922,191 @@ describe('task_complete clears waiting', () => {
     ];
     const turns = proc.process(events);
     expect(turns[0].items.some(i => i.type === 'waiting')).toBe(false);
+  });
+});
+
+describe('limit notices', () => {
+  const items = (events: DebugEvent[]) => new EventProcessor().process(events).flatMap((t) => t.items);
+
+  it('shows one "trying again" note through repeated retries, gone once the reply starts', () => {
+    const during = items([evt('waiting'), evt('retry', { provider: 'groq', attempt: 1, status: 429 }), evt('retry', { provider: 'groq', attempt: 2, status: 429 })]);
+    expect(during.filter((i) => i.type === 'notice')).toEqual([expect.objectContaining({ data: { kind: 'retrying', provider: 'groq', status: 429 } })]);
+
+    const after = items([evt('waiting'), evt('retry', { provider: 'groq' }), evt('assistant_delta', { text: 'Hi' })]);
+    expect(after.some((i) => i.type === 'notice')).toBe(false);
+  });
+
+  it('keeps a model switch in the thread', () => {
+    const list = items([
+      evt('waiting'),
+      // Not 'busy', the default, so the event's own reason has to come through.
+      evt('model_switched', { provider: 'openrouter', fromModel: 'a:free', toModel: 'b:free', reason: 'unavailable' }),
+      evt('assistant_delta', { text: 'Hi' }),
+    ]);
+    expect(list.find((i) => i.type === 'notice')?.data).toEqual({ kind: 'switched', provider: 'openrouter', fromModel: 'a:free', toModel: 'b:free', reason: 'unavailable' });
+  });
+});
+
+describe('EventProcessor — where a turn\'s Restore and Retry go', () => {
+  const turnsOf = (events: DebugEvent[]) => new EventProcessor().process(events);
+
+  it('leaves the snapshot a server run takes before it starts off the user\'s message', () => {
+    const turns = turnsOf([
+      userMsg('build it'),
+      evt('checkpoint_created', { checkpointId: 'before' }),
+      evt('iteration', { iteration: 1 }),
+      evt('assistant_delta', { text: 'Done' }),
+      evt('checkpoint_created', { checkpointId: 'after' }),
+    ]);
+    expect(turns.map((t) => t.checkpointId)).toEqual([undefined, 'after']);
+  });
+
+  it('puts the checkpoint taken at the end on the response, not on the next message', () => {
+    // The order saved from a real run: the last step opens a turn and ends empty, the run
+    // completes, then the end checkpoint arrives, then the next prompt.
+    const turns = turnsOf([
+      userMsg('build it'),
+      evt('waiting'),
+      evt('checkpoint_created', { checkpointId: 'before' }),
+      evt('iteration', { iteration: 1 }),
+      evt('assistant_delta', { text: 'Done' }),
+      evt('iteration', { iteration: 2 }),
+      evt('waiting'),
+      evt('task_complete', {}),
+      evt('checkpoint_created', { checkpointId: 'after' }),
+      userMsg('next thing'),
+    ]);
+    const withButtons = turns.filter((t) => t.checkpointId);
+    expect(withButtons).toHaveLength(1);
+    expect(withButtons[0].checkpointId).toBe('after');
+    expect(withButtons[0].items.some((i) => i.type === 'user')).toBe(false);
+    expect(turns.at(-1)?.items.some((i) => i.type === 'user')).toBe(true);
+    expect(turns.at(-1)?.checkpointId).toBeUndefined();
+  });
+
+  it('shows no checkpoint for a response older than the events kept, rather than on the next prompt', () => {
+    // The kept events can begin after a run's end, with its checkpoint as the first thing in view.
+    const turns = turnsOf([
+      evt('task_complete', {}),
+      evt('checkpoint_created', { checkpointId: 'older' }),
+      userMsg('next thing'),
+      evt('iteration', { iteration: 1 }),
+      evt('assistant_delta', { text: 'ok' }),
+    ]);
+    expect(turns.some((t) => t.checkpointId)).toBe(false);
+  });
+
+  it('puts the checkpoint on the stopped card when a run stops before any reply', () => {
+    const turns = turnsOf([
+      userMsg('build it'),
+      evt('checkpoint_created', { checkpointId: 'before' }),
+      evt('iteration', { iteration: 1 }),
+      evt('api_stopped', { errorCategory: 'blocked', provider: 'openrouter' }),
+      evt('checkpoint_created', { checkpointId: 'after' }),
+    ]);
+    expect(turns.at(-1)?.checkpointId).toBe('after');
+    expect(turns[0].checkpointId).toBeUndefined();
+  });
+});
+
+describe('EventProcessor — the model "Free models" picked', () => {
+  it('puts the pick in the thread as a notice', () => {
+    const list = new EventProcessor().process([evt('model_picked', { provider: 'openrouter', model: 'a:free' })]).flatMap((t) => t.items);
+    expect(list.find((i) => i.type === 'notice')?.data).toEqual({ kind: 'picked', provider: 'openrouter', toModel: 'a:free' });
+  });
+
+  it('notes the free router\'s model where it changed, and not again while it stays the same', () => {
+    const list = new EventProcessor().process([
+      userMsg('go'),
+      evt('iteration', { iteration: 1 }),
+      evt('model_resolved', { provider: 'openrouter', model: 'a:free' }),
+      evt('assistant_delta', { text: 'step one' }),
+      evt('iteration', { iteration: 2 }),
+      evt('model_resolved', { provider: 'openrouter', model: 'a:free' }),
+      evt('assistant_delta', { text: 'step two' }),
+      evt('iteration', { iteration: 3 }),
+      evt('model_resolved', { provider: 'openrouter', model: 'b:free' }),
+    ]).flatMap((t) => t.items);
+    expect(list.filter((i) => i.type === 'notice').map((i) => i.data.toModel)).toEqual(['a:free', 'b:free']);
+  });
+
+  it('notes it again at the start of the next response', () => {
+    const list = new EventProcessor().process([
+      userMsg('go'),
+      evt('model_resolved', { provider: 'openrouter', model: 'a:free' }),
+      evt('assistant_delta', { text: 'done' }),
+      userMsg('again'),
+      evt('model_resolved', { provider: 'openrouter', model: 'a:free' }),
+    ]).flatMap((t) => t.items);
+    expect(list.filter((i) => i.type === 'notice')).toHaveLength(2);
+  });
+});
+
+describe('EventProcessor — a run that stops with a tool in flight', () => {
+  const tools = (turns: ReturnType<EventProcessor['process']>) =>
+    turns.flatMap((t) => t.items).filter((i) => i.type === 'tool').map((i) => i.data.status);
+
+  it.each(['stopped', 'task_complete'])('marks the unfinished tool stopped on %s, leaving finished ones alone', (end) => {
+    const proc = new EventProcessor();
+    const turns = proc.process([
+      userMsg('build it'),
+      evt('toolCalls', { toolCalls: [
+        { id: 'tc-1', function: { name: 'bash', arguments: '{"command":"ls"}' } },
+        { id: 'tc-2', function: { name: 'bash', arguments: '{"command":"npm test"}' } },
+      ] }),
+      evt('tool_status', { toolCallId: 'tc-1', status: 'completed', result: 'ok' }),
+      evt('tool_status', { toolCallId: 'tc-2', status: 'executing' }),
+      evt(end, {}),
+    ]);
+    expect(tools(turns)).toEqual(['completed', 'stopped']);
+  });
+});
+
+
+describe('limit notices and stops — waiting indicator', () => {
+  const items = (events: DebugEvent[]) => new EventProcessor().process(events).flatMap((t) => t.items);
+
+  it('keeps the "trying again" note when a waiting indicator follows it', () => {
+    const list = items([evt('retry', { provider: 'groq', status: 429 }), evt('waiting')]);
+    expect(list.filter((i) => i.type === 'notice')).toHaveLength(1);
+  });
+
+  it('drops the waiting indicator when the model is switched', () => {
+    const list = items([evt('waiting'), evt('model_switched', { provider: 'openrouter', fromModel: 'a', toModel: 'b' })]);
+    expect(list.map((i) => i.type)).toEqual(['notice']);
+  });
+
+  it('shows a stop on a provider error as its own item, with the event\'s data, and drops waiting', () => {
+    const data = { message: 'Daily limit reached', errorCategory: 'daily_limit', provider: 'openrouter' };
+    const list = items([evt('waiting'), evt('api_stopped', data)]);
+    expect(list.map((i) => i.type)).toEqual(['api_stopped']);
+    expect(list[0].data).toEqual(data);
+  });
+});
+
+describe('EventProcessor — tools left in flight when a run ends', () => {
+  const statuses = (turns: ReturnType<EventProcessor['process']>) =>
+    turns.flatMap((t) => t.items).filter((i) => i.type === 'tool').map((i) => i.data.status);
+  const call = (id: string) => ({ id, function: { name: 'bash', arguments: '{"command":"ls"}' } });
+
+  it('marks a tool that never started as stopped', () => {
+    const turns = new EventProcessor().process([
+      userMsg('build it'),
+      evt('toolCalls', { toolCalls: [call('tc-1')] }),
+      evt('task_complete', {}),
+    ]);
+    expect(statuses(turns)).toEqual(['stopped']);
+  });
+
+  it('marks a tool still running in an earlier turn as stopped', () => {
+    const turns = new EventProcessor().process([
+      userMsg('build it'),
+      evt('toolCalls', { toolCalls: [call('tc-1')] }),
+      evt('tool_status', { toolCallId: 'tc-1', status: 'executing' }),
+      userMsg('and now this'),
+      evt('task_complete', {}),
+    ]);
+    expect(turns.length).toBeGreaterThan(1);
+    expect(statuses(turns)).toEqual(['stopped']);
   });
 });

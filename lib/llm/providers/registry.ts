@@ -41,32 +41,62 @@ const codexModels: ProviderModel[] = [
     supportsVision: true,
     inputModalities: ['text', 'image'],
   },
+  ...(['low', 'medium', 'high'] as const).map(quality => ({
+    id: `gpt-image-2-${quality}`,
+    name: `GPT Image 2 (${quality[0].toUpperCase()}${quality.slice(1)})`,
+    description: 'Image generation through your ChatGPT subscription.',
+    contextLength: 0,
+    supportsFunctions: false,
+    inputModalities: ['text'] as InputModality[],
+    outputModalities: ['image' as const],
+  })),
 ];
 
 const geminiModels: ProviderModel[] = [
   {
-    id: 'gemini-2.5-flash',
-    name: 'Gemini 2.5 Flash',
-    description: 'Latest fast Gemini model with thinking',
+    id: 'gemini-3.8-flash',
+    name: 'Gemini 3.8 Flash',
+    description: 'Current fast Gemini model with thinking',
     contextLength: 1048576,
     maxTokens: 65536,
     supportsFunctions: true,
+    supportsReasoning: true,
   },
   {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro',
+    id: 'gemini-3.5-flash',
+    name: 'Gemini 3.5 Flash',
+    description: 'Fast Gemini model with thinking',
+    contextLength: 1048576,
+    maxTokens: 65536,
+    supportsFunctions: true,
+    supportsReasoning: true,
+  },
+  {
+    id: 'gemini-3.1-pro-preview',
+    name: 'Gemini 3.1 Pro Preview',
     description: 'Advanced reasoning and analysis',
     contextLength: 1048576,
     maxTokens: 65536,
     supportsFunctions: true,
+    supportsReasoning: true,
   },
   {
-    id: 'gemini-2.0-flash',
-    name: 'Gemini 2.0 Flash',
-    description: 'Fast and versatile',
+    id: 'gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash',
+    description: 'Previous generation fast model',
     contextLength: 1048576,
-    maxTokens: 8192,
+    maxTokens: 65536,
     supportsFunctions: true,
+    supportsReasoning: true,
+  },
+  {
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    description: 'Previous generation reasoning model',
+    contextLength: 1048576,
+    maxTokens: 65536,
+    supportsFunctions: true,
+    supportsReasoning: true,
   }
 ];
 
@@ -256,7 +286,7 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
   huggingface: {
     id: 'huggingface',
     name: 'HuggingFace',
-    description: 'Free inference with your HuggingFace account',
+    description: 'Models through your HuggingFace account, paid from its credits',
     apiKeyRequired: false,
     apiKeyPlaceholder: 'hf_...',
     apiKeyHelpUrl: 'https://huggingface.co/settings/tokens',
@@ -271,7 +301,7 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'Ollama',
     description: 'Run models locally with Ollama',
     apiKeyRequired: false,
-    baseUrl: 'http://localhost:11434/v1',
+    baseUrl: 'http://127.0.0.1:11434/v1',
     supportsModelDiscovery: true,
     supportsFunctions: true,
     supportsStreaming: true,
@@ -282,7 +312,7 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'LM Studio',
     description: 'Local model server with tool use support',
     apiKeyRequired: false,
-    baseUrl: 'http://localhost:1234/v1',
+    baseUrl: 'http://127.0.0.1:1234/v1',
     supportsModelDiscovery: true,
     supportsFunctions: true,
     supportsStreaming: true,
@@ -293,7 +323,7 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'llama.cpp',
     description: 'Run GGUF models locally with llama-server',
     apiKeyRequired: false,
-    baseUrl: 'http://localhost:8080/v1',
+    baseUrl: 'http://127.0.0.1:8080/v1',
     supportsModelDiscovery: true,
     supportsFunctions: true,
     supportsStreaming: true,
@@ -304,7 +334,7 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'mesh-llm',
     description: 'Distributed p2p inference — free open models via shared compute',
     apiKeyRequired: false,
-    baseUrl: 'http://localhost:9337/v1',
+    baseUrl: 'http://127.0.0.1:9337/v1',
     supportsModelDiscovery: true,
     supportsFunctions: true,
     supportsStreaming: true,
@@ -315,9 +345,19 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'SambaNova',
     description: 'High-performance AI chips for inference',
     apiKeyRequired: true,
-    apiKeyPlaceholder: 'SambaNova API Key',
     apiKeyHelpUrl: 'https://cloud.sambanova.ai/apis',
     baseUrl: 'https://api.sambanova.ai/v1',
+    supportsModelDiscovery: true,
+    supportsFunctions: true,
+    supportsStreaming: true
+  },
+  deepseek: {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    description: 'DeepSeek models for coding and reasoning',
+    apiKeyRequired: true,
+    apiKeyHelpUrl: 'https://platform.deepseek.com/api_keys',
+    baseUrl: 'https://api.deepseek.com/v1',
     supportsModelDiscovery: true,
     supportsFunctions: true,
     supportsStreaming: true
@@ -327,7 +367,6 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'MiniMax',
     description: 'MiniMax M2 models for coding and reasoning',
     apiKeyRequired: true,
-    apiKeyPlaceholder: 'Your MiniMax API Key',
     apiKeyHelpUrl: 'https://platform.minimax.io/user-center/basic-information/interface-key',
     baseUrl: 'https://api.minimax.io/v1',
     models: minimaxModels,
@@ -340,13 +379,36 @@ export const providers: Record<BuiltInProviderId, ProviderConfig> = {
     name: 'Zhipu AI',
     description: 'GLM models for reasoning, coding, and vision',
     apiKeyRequired: true,
-    apiKeyPlaceholder: 'Your Zhipu AI API Key',
     apiKeyHelpUrl: 'https://z.ai/subscribe',
     baseUrl: 'https://api.z.ai/api/paas/v4',
     models: zhipuModels,
     supportsModelDiscovery: false,
     supportsFunctions: true,
     supportsStreaming: true
+  },
+  pollinations: {
+    id: 'pollinations',
+    name: 'Pollinations',
+    description: 'Many models through one key, paid for in Pollen',
+    apiKeyRequired: true,
+    apiKeyPlaceholder: 'sk_...',
+    apiKeyHelpUrl: 'https://enter.pollinations.ai/keys',
+    baseUrl: 'https://gen.pollinations.ai/v1',
+    supportsModelDiscovery: true,
+    supportsFunctions: true,
+    supportsStreaming: true,
+  },
+  vercel: {
+    id: 'vercel',
+    name: 'Vercel AI Gateway',
+    description: 'Many providers through one key, with a monthly free credit',
+    apiKeyRequired: true,
+    apiKeyPlaceholder: 'vck_...',
+    apiKeyHelpUrl: 'https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys',
+    baseUrl: 'https://ai-gateway.vercel.sh/v1',
+    supportsModelDiscovery: true,
+    supportsFunctions: true,
+    supportsStreaming: true,
   },
   'opencode-go': {
     id: 'opencode-go',
@@ -392,8 +454,17 @@ export function getProviderArchetype(id: ProviderId): ProviderArchetype {
   return 'cloud';
 }
 
+/**
+ * Every provider, built-in and custom, ordered by name.
+ *
+ * Sorted here rather than in each list so Connections, the model settings picker and anything
+ * else added later agree; registry declaration order is an implementation detail and not
+ * something to scan a list by.
+ */
 export function getAllProviders(): ProviderConfig[] {
-  return [...Object.values(providers), ...Object.values(getCustomProviders())];
+  return [...Object.values(providers), ...Object.values(getCustomProviders())].sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
 }
 
 /**
@@ -425,7 +496,7 @@ export function getDefaultModel(provider: ProviderId): string {
     case 'groq':
       return 'llama-3.3-70b-versatile';
     case 'gemini':
-      return 'gemini-2.5-flash';
+      return 'gemini-3.8-flash';
     case 'huggingface':
       // Recommended onboarding default (confirmed live on router.huggingface.co).
       return 'deepseek-ai/DeepSeek-V4-Flash';
@@ -439,12 +510,27 @@ export function getDefaultModel(provider: ProviderId): string {
       return 'Meta-Llama-3.3-70B-Instruct';
     case 'zhipu':
       return 'glm-5';
+    case 'deepseek':
+      // Native API naming, no vendor prefix. Without this case the switch fell through to the
+      // OpenRouter-style slug below, which api.deepseek.com rejects.
+      return 'deepseek-v4-flash';
     case 'minimax':
       return 'MiniMax-M2.7';
     case 'opencode-go':
       return '';
+    case 'pollinations':
+      return 'deepseek/deepseek-v4.1-flash';
+    case 'vercel':
+      return 'deepseek/deepseek-v4-flash';
+    case 'meshllm':
+      // Models come from whatever peers the mesh has, so there is nothing to name up front.
+      return '';
     default:
-      return 'minimax/minimax-m2.7';
+      // No model rather than another vendor's. Every built-in has a case above, so this arm is
+      // only reached by an id that is neither built-in nor a registered custom provider, such as
+      // a stale one left in localStorage. An empty string surfaces as "no model selected", which
+      // is the truth; a real-looking slug would be sent to an API that rejects it.
+      return '';
   }
 }
 

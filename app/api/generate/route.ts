@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { classifyProviderError, classifyGeminiError, providerMessageForDisplay, type ProviderErrorClass } from '@/lib/llm/provider-errors';
+import { isFreeModels, FREE_MODELS_FALLBACK } from '@/lib/llm/suggestions/free-models';
+import { supportedCommandList } from '@/lib/vfs/shell-commands';
 import { ProviderId } from '@/lib/llm/providers/types';
 import { getProvider, getDefaultModel } from '@/lib/llm/providers/registry';
 import { getApiEndpoint, buildHeaders, resolveTemperature } from '@/lib/llm/request-builder';
@@ -9,6 +12,8 @@ import { applyReasoningReplayPolicy } from '@/lib/llm/reasoning-replay';
 import { consolidateSystemMessages } from '@/lib/llm/consolidate-system-messages';
 import { logger } from '@/lib/utils';
 import { handleCodexGeneration } from '@/lib/llm/codex-adapter';
+import { buildGeminiRequestBody, createGeminiToCompletionsTransformer, geminiToCompletionsResponse } from '@/lib/llm/gemini-adapter';
+import { buildOllamaChatBody, createOllamaToCompletionsTransformer, messagesToOllama, ollamaToCompletionsResponse, ollamaOrigin, resolveOllamaNumCtx } from '@/lib/llm/ollama-adapter';
 
 // Helper to extract text content from string or ContentBlock[]
 function getTextContent(content: string | ContentBlock[]): string {
@@ -48,85 +53,30 @@ function toAnthropicContent(content: string | ContentBlock[]): any {
   });
 }
 
-// Transform messages to Gemini format
-function toGeminiContents(messages: LLMMessage[]): { contents: any[]; systemInstruction?: any } {
-  let systemInstruction: any = undefined;
-  const contents: any[] = [];
-
-  for (const msg of messages) {
-    if (msg.role === 'system') {
-      systemInstruction = { parts: [{ text: getTextContent(msg.content) }] };
-      continue;
+// Ollama reports a model's trained context length via /api/show; the value picks the
+// num_ctx the model is loaded with. Cached per process: the answer never changes for a
+// given model tag, and the lookup would otherwise run on every turn.
+const ollamaContextCache = new Map<string, number | undefined>();
+async function ollamaModelContextLength(origin: string, model: string): Promise<number | undefined> {
+  const key = `${origin}|${model}`;
+  if (ollamaContextCache.has(key)) return ollamaContextCache.get(key);
+  let length: number | undefined;
+  try {
+    const res = await fetch(`${origin}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: model }),
+    });
+    if (res.ok) {
+      const info = (await res.json())?.model_info ?? {};
+      const entry = Object.entries(info).find(([k]) => k.endsWith('.context_length'));
+      if (entry && typeof entry[1] === 'number') length = entry[1];
     }
-
-    const role = msg.role === 'assistant' ? 'model' : 'user';
-    const parts: any[] = [];
-
-    if (typeof msg.content === 'string') {
-      parts.push({ text: msg.content });
-    } else if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block.type === 'text') {
-          parts.push({ text: block.text });
-        } else if (block.type === 'image_url') {
-          try {
-            const { mediaType, data } = parseDataUrl(block.image_url.url);
-            parts.push({ inline_data: { mime_type: mediaType, data } });
-          } catch {
-            logger.warn('[API] Failed to parse image data URL for Gemini');
-          }
-        }
-      }
-    }
-
-    if (parts.length > 0) {
-      contents.push({ role, parts });
-    }
+  } catch {
+    // Unreachable or unknown model: the chat request that follows reports it properly.
   }
-
-  return { contents, systemInstruction };
-}
-
-// Build Gemini-format request body from the standard OpenAI-format parameters
-function buildGeminiRequestBody(
-  messages: LLMMessage[],
-  options: {
-    maxTokens?: number;
-    temperature?: number;
-    tools?: any[];
-    toolChoice?: any;
-    reasoning?: any;
-  }
-): Record<string, unknown> {
-  const { contents, systemInstruction } = toGeminiContents(messages);
-  const body: Record<string, unknown> = { contents };
-
-  if (systemInstruction) {
-    body.system_instruction = systemInstruction;
-  }
-
-  const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: options.maxTokens || 4096,
-    temperature: options.temperature ?? 0.7,
-  };
-
-  if (options.reasoning) {
-    generationConfig.thinkingConfig = { thinkingBudget: options.reasoning.max_tokens || 4096 };
-  }
-
-  body.generationConfig = generationConfig;
-
-  if (options.tools && options.tools.length > 0) {
-    body.tools = [{
-      function_declarations: options.tools.map((t: any) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.parameters,
-      })),
-    }];
-  }
-
-  return body;
+  ollamaContextCache.set(key, length);
+  return length;
 }
 
 // Extract images from messages for Ollama (images field at request level)
@@ -158,8 +108,13 @@ function extractOllamaImages(messages: LLMMessage[]): { processedMessages: LLMMe
 }
 
 export async function POST(request: NextRequest) {
+  // Set once the provider is known, for the network-error message in the catch below.
+  let localTarget: { name: string; url: string; hint: string } | undefined;
   try {
-    const { prompt, apiKey: clientApiKey, model, tools, context, messages, tool_choice, provider, max_tokens, reasoning, stream: requestStream, baseUrl: requestBaseUrl } = await request.json();
+    const { prompt, apiKey: clientApiKey, model: requestedModel, tools, context, messages, tool_choice, provider, max_tokens, reasoning, stream: requestStream, baseUrl: requestBaseUrl, customHeaders: requestCustomHeaders, context_length: requestContextLength } = await request.json();
+    // "Free models" is resolved by the client; one that arrives unresolved goes to OpenRouter's
+    // own free router rather than to an id no provider knows.
+    const model = isFreeModels(requestedModel) ? FREE_MODELS_FALLBACK : requestedModel;
 
     const selectedProvider: ProviderId = provider || 'openrouter';
     const providerConfig = getProvider(selectedProvider);
@@ -173,6 +128,13 @@ export async function POST(request: NextRequest) {
     // local providers (Ollama/LM Studio/llama.cpp) legitimately point at localhost and are
     // exempt. On hosted instances, network egress filtering blocks DNS-rebinding past this.
     if (customBaseUrl && !providerConfig.isLocal) assertPublicHttpUrl(customBaseUrl);
+    if (providerConfig.isLocal) {
+      localTarget = {
+        name: providerConfig.name,
+        url: customBaseUrl || providerConfig.baseUrl || '',
+        hint: selectedProvider === 'ollama' ? ' (start it with "ollama serve")' : '',
+      };
+    }
 
     if (!prompt && !messages) {
       return NextResponse.json(
@@ -197,9 +159,9 @@ Guidelines:
 Capabilities:
 - One tool: bash({ command: string }) for commands and file editing.
 - Edit files with bash: cat > /file << 'EOF' for full rewrites, sed -i 's/old/new/g' for substitutions.
-- Supported commands: ls, cat, nl [-ba], grep (-n -i), find (-name), mkdir -p, rm [-rfv], rmdir [-v], mv, cp [-r], echo, sed [-i] 's/pat/repl/[g]'.
+- Supported commands: ${supportedCommandList()}.
 - Supports pipes (|), redirects (> >>), and && chaining.
-- No network; only /workspace paths exist.
+- Only /workspace paths exist; reach the network with curl.
   • Note: both '/path' and '/workspace/path' are accepted; '/workspace' is normalized to '/'.
 
 Habits:
@@ -233,7 +195,9 @@ Habits:
       { role: 'user', content: prompt }
     ];
     
-    if (messages && !messages.some((m: LLMMessage) => m.role === 'system')) {
+    // Only agent requests get the agent system prompt. Single-shot utility calls (transcription,
+    // skill evaluation) send no tools and carry their own instructions in the user message.
+    if (messages && tools?.length && !messages.some((m: LLMMessage) => m.role === 'system')) {
       chatMessages.unshift({ role: 'system', content: systemPrompt });
     }
 
@@ -254,7 +218,7 @@ Habits:
       });
     }
 
-    const headers = buildHeaders(selectedProvider, apiKey, request.headers.get('referer'), providerConfig, wireFormat);
+    const headers = buildHeaders(selectedProvider, apiKey, providerConfig, wireFormat, requestCustomHeaders);
     
     let processedMessages = chatMessages;
     let anthropicSystemPrompt = '';
@@ -357,7 +321,7 @@ Habits:
     }
 
     const streamEnabled = requestStream !== false;
-    const apiEndpoint = getApiEndpoint(selectedProvider, providerConfig, model, { apiKey, stream: streamEnabled }, customBaseUrl, wireFormat);
+    let apiEndpoint = getApiEndpoint(selectedProvider, providerConfig, model, { apiKey, stream: streamEnabled }, customBaseUrl, wireFormat);
 
     // --- Gemini: build entirely different request body ---
     if (selectedProvider === 'gemini') {
@@ -373,13 +337,11 @@ Habits:
         }
       }
 
-      const modelName = model || '';
-      const needsReasoning = modelName.includes('thinking') || modelName.includes('2.5') || modelName.includes('3-pro');
       const geminiBody = buildGeminiRequestBody(processedMessages, {
+        model: model || '',
         maxTokens: max_tokens,
         temperature: 0.7,
         tools: validTools.length > 0 ? validTools : undefined,
-        reasoning: needsReasoning ? { max_tokens: 4096 } : undefined,
       });
 
       const response = await fetch(apiEndpoint, {
@@ -392,24 +354,26 @@ Habits:
       if (!response.ok) {
         const errorText = await response.text();
         let cleanError: string;
+        let geminiClass: ProviderErrorClass = {};
         try {
           const parsed = JSON.parse(errorText);
           cleanError = parsed.error?.message || `HTTP ${response.status}`;
+          geminiClass = classifyGeminiError(response.status, parsed.error?.details);
         } catch {
           cleanError = `HTTP ${response.status} — ${response.statusText || 'check your API key and try again'}`;
         }
+        if (!geminiClass.code) geminiClass = classifyProviderError({ status: response.status, provider: 'gemini', message: cleanError, headers: response.headers });
         return NextResponse.json(
-          { error: `Google Gemini API error: ${cleanError}` },
+          { ...geminiClass, error: `Google Gemini API error: ${cleanError}` },
           { status: response.status }
         );
       }
 
       if (!streamEnabled) {
-        const data = await response.json();
-        return NextResponse.json(data);
+        return NextResponse.json(geminiToCompletionsResponse(await response.json()));
       }
 
-      return new Response(response.body, {
+      return new Response(response.body?.pipeThrough(createGeminiToCompletionsTransformer()), {
         headers: {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -544,10 +508,29 @@ Habits:
       };
     }
 
+    let outgoingBody: Record<string, unknown> = requestBody;
+    if (selectedProvider === 'ollama') {
+      const origin = ollamaOrigin(customBaseUrl || providerConfig.baseUrl || 'http://127.0.0.1:11434');
+      apiEndpoint = `${origin}/api/chat`;
+      outgoingBody = buildOllamaChatBody(processedMessages, {
+        model: String(requestBody.model),
+        stream: streamEnabled,
+        numCtx: resolveOllamaNumCtx(
+          await ollamaModelContextLength(origin, String(requestBody.model)),
+          typeof requestContextLength === 'number' ? requestContextLength : undefined,
+        ),
+        maxTokens: requestBody.max_tokens as number,
+        temperature: requestBody.temperature as number,
+        tools: Array.isArray(requestBody.tools)
+          ? (requestBody.tools as Array<{ function: ToolDefinition }>).map(t => t.function)
+          : undefined,
+      });
+    }
+
     const response = await fetch(apiEndpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify(requestBody),
+      body: JSON.stringify(outgoingBody),
       signal: request.signal,
     });
 
@@ -556,8 +539,10 @@ Habits:
 
       // Try to parse and extract clean error message from JSON response
       let cleanError = errorText;
+      let errorMetadata: Record<string, unknown> | undefined;
       try {
         const parsed = JSON.parse(errorText);
+        if (parsed.error?.metadata && typeof parsed.error.metadata === 'object') errorMetadata = parsed.error.metadata;
         // OpenRouter nested error structure: { error: { message: "...", metadata: { raw: "..." } } }
         if (parsed.error?.message) {
           cleanError = parsed.error.message;
@@ -604,15 +589,37 @@ Habits:
       }
       // --- Provider-specific error handling ---
       const lowerError = cleanError.toLowerCase();
+      const errorClass = classifyProviderError({
+        status: response.status,
+        provider: selectedProvider,
+        message: cleanError,
+        metadata: errorMetadata,
+        headers: response.headers,
+      });
 
-      // Auth errors — actionable message for all providers
+      // The provider's own words for a refusal or an auth failure are shown under Details. Some
+      // providers echo the key they were given, so it is masked, and the text is bounded.
+      const providerSaid = providerMessageForDisplay(cleanError, apiKey);
+
+      // A request the provider refused for its content (moderation) or a model it refused to serve:
+      // its own words say why, so they are passed on rather than an authentication hint.
+      if (errorClass.code === 'blocked' || errorClass.code === 'model_refused') {
+        const reasons = Array.isArray(errorMetadata?.reasons) ? (errorMetadata.reasons as unknown[]).filter((r) => typeof r === 'string') : [];
+        const said = providerMessageForDisplay(`${cleanError}${reasons.length ? ` (${reasons.join(', ')})` : ''}`, apiKey);
+        return NextResponse.json(
+          { ...errorClass, error: `${providerConfig.name} refused the request: ${said}` },
+          { status: response.status }
+        );
+      }
+
+      // Auth errors — actionable message for all providers, with what the provider said
       if (response.status === 401 || response.status === 403) {
         const providerName = providerConfig.name;
         const authHint = providerConfig.usesOAuth
           ? `Try reconnecting your ${providerName} account in Settings.`
           : `Check your ${providerName} API key in Settings.`;
         return NextResponse.json(
-          { error: `${providerName} authentication failed. ${authHint}` },
+          { ...errorClass, error: `${providerName} authentication failed (${providerSaid}). ${authHint}` },
           { status: response.status }
         );
       }
@@ -631,7 +638,7 @@ Habits:
         lowerError.includes('retry after')
       )) {
         return NextResponse.json(
-          { error: `${providerConfig.name} is temporarily rate-limited. Try again in a moment.` },
+          { ...errorClass, error: `${providerConfig.name} is temporarily rate-limited. Try again in a moment.` },
           { status: 429, headers: rateLimitHeaders }
         );
       }
@@ -645,18 +652,18 @@ Habits:
       ))) {
         if (selectedProvider === 'huggingface') {
           return NextResponse.json(
-            { error: 'HuggingFace free usage limit reached. You get $0.10/month in free inference. Upgrade at huggingface.co/pricing or wait for your credits to reset.' },
+            { ...errorClass, error: 'HuggingFace free usage limit reached. You get $0.10/month in free inference. Upgrade at huggingface.co/pricing or wait for your credits to reset.' },
             { status: 429 }
           );
         }
         if (selectedProvider === 'openrouter') {
           return NextResponse.json(
-            { error: 'OpenRouter credit limit reached. Add credits at openrouter.ai/credits or switch to a provider with your own API key.' },
+            { ...errorClass, error: 'OpenRouter credit limit reached. Add credits at openrouter.ai/credits or switch to a provider with your own API key.' },
             { status: 429 }
           );
         }
         return NextResponse.json(
-          { error: `${providerConfig.name} usage limit reached. Check your billing or plan at your provider's dashboard.` },
+          { ...errorClass, error: `${providerConfig.name} usage limit reached. Check your billing or plan at your provider's dashboard.` },
           { status: 429 }
         );
       }
@@ -667,7 +674,7 @@ Habits:
         lowerError.includes('no such model') || lowerError.includes('invalid model')
       )) {
         return NextResponse.json(
-          { error: `Model not available on ${providerConfig.name}. It may have been removed or renamed. Try selecting a different model in Settings.` },
+          { ...errorClass, error: `Model not available on ${providerConfig.name}. It may have been removed or renamed. Try selecting a different model in Settings.` },
           { status: 400 }
         );
       }
@@ -714,8 +721,8 @@ You can make multiple tool calls in a single response. Always include the tool_c
         }
 
         const fallbackBody: any = {
-          ...requestBody,
-          messages: fallbackMessages
+          ...outgoingBody,
+          messages: selectedProvider === 'ollama' ? messagesToOllama(fallbackMessages) : fallbackMessages
         };
         delete fallbackBody.tools;
         delete fallbackBody.tool_choice;
@@ -745,13 +752,14 @@ You can make multiple tool calls in a single response. Always include the tool_c
           'X-Tool-Fallback': 'json-parsing'
         };
 
-        return new Response(fallbackResponse.body, {
-          headers: fallbackHeaders,
-        });
+        return new Response(
+          selectedProvider === 'ollama' ? fallbackResponse.body?.pipeThrough(createOllamaToCompletionsTransformer()) : fallbackResponse.body,
+          { headers: fallbackHeaders },
+        );
         }
         // Non-local providers: actionable error message
         return NextResponse.json(
-          { error: `This model does not support tool/function calling. Try a different model or switch to OpenRouter with MiniMax M2.7.` },
+          { ...errorClass, error: `This model does not support tool/function calling. Try a different model or switch to OpenRouter with MiniMax M2.7.` },
           { status: 400 }
         );
       }
@@ -759,7 +767,7 @@ You can make multiple tool calls in a single response. Always include the tool_c
       // Anthropic overloaded (529) — transient, will be retried by orchestrator
       if (response.status === 529) {
         return NextResponse.json(
-          { error: `${providerConfig.name} is temporarily overloaded. The request will be retried automatically.` },
+          { ...errorClass, error: `${providerConfig.name} is temporarily overloaded. The request will be retried automatically.` },
           { status: 529 }
         );
       }
@@ -767,13 +775,13 @@ You can make multiple tool calls in a single response. Always include the tool_c
       // OpenRouter 503 — no provider available for this model/routing config
       if (selectedProvider === 'openrouter' && response.status === 503) {
         return NextResponse.json(
-          { error: `No provider currently available for this model on OpenRouter. The model may be temporarily down. Try a different model or wait a few minutes.` },
+          { ...errorClass, error: `No provider currently available for this model on OpenRouter. The model may be temporarily down. Try a different model or wait a few minutes.` },
           { status: 503 }
         );
       }
 
       return NextResponse.json(
-        { error: `${providerConfig.name} API error: ${cleanError}` },
+        { ...errorClass, error: `${providerConfig.name} API error: ${cleanError}` },
         { status: response.status, headers: rateLimitHeaders }
       );
     }
@@ -781,7 +789,7 @@ You can make multiple tool calls in a single response. Always include the tool_c
     // Non-streaming: return JSON directly
     if (!streamEnabled) {
       const data = await response.json();
-      return NextResponse.json(data);
+      return NextResponse.json(selectedProvider === 'ollama' ? ollamaToCompletionsResponse(data) : data);
     }
 
     const responseHeaders: Record<string, string> = {
@@ -806,9 +814,10 @@ You can make multiple tool calls in a single response. Always include the tool_c
       }
     }
 
-    return new Response(response.body, {
-      headers: responseHeaders,
-    });
+    return new Response(
+      selectedProvider === 'ollama' ? response.body?.pipeThrough(createOllamaToCompletionsTransformer()) : response.body,
+      { headers: responseHeaders },
+    );
   } catch (error) {
     // Client disconnected — abort is expected, no error response needed
     if (error instanceof Error && error.name === 'AbortError') {
@@ -817,7 +826,9 @@ You can make multiple tool calls in a single response. Always include the tool_c
     const message = error instanceof Error ? error.message : 'Unknown error';
     const isNetwork = /fetch failed|Failed to fetch|NetworkError/i.test(message);
     const friendly = isNetwork
-      ? 'Network error: unable to reach the model API. Check your internet connection or proxy settings.'
+      ? (localTarget
+        ? `Could not reach ${localTarget.name} at ${localTarget.url}. Make sure it is running on the same machine as OSW Studio${localTarget.hint}.`
+        : 'Network error: unable to reach the model API. Check your internet connection or proxy settings.')
       : message;
     return NextResponse.json(
       { error: friendly },

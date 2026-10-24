@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef, Component, type ReactNode, type ErrorInfo } from 'react';
-import MonacoEditor, { useMonaco } from '@monaco-editor/react';
+import { useTranslations } from 'next-intl';
+import MonacoEditor, { loader, type Monaco } from '@monaco-editor/react';
 import { VirtualFile, ProjectRuntime, getSpecificMimeType } from '@/lib/vfs/types';
 import { vfs } from '@/lib/vfs';
 import { X, Code2, Save, FileCode, Image as ImageIcon, Film, AlertCircle } from 'lucide-react';
@@ -11,6 +12,24 @@ import { cn, logger } from '@/lib/utils';
 import { useTheme } from 'next-themes';
 import { useTypescriptIntelliSense } from '@/lib/hooks/use-typescript-intellisense';
 import { track } from '@/lib/telemetry';
+
+/**
+ * Monaco, once loaded. `useMonaco` from @monaco-editor/react leaves its load unhandled when the
+ * editor unmounts first (closing a project while it loads), which surfaces as an unhandled
+ * `{type: 'cancelation'}` rejection; this is the same hook with the cancellation caught.
+ */
+export function useLoadedMonaco(): Monaco | null {
+  const [monaco, setMonaco] = useState<Monaco | null>(() => loader.__getMonacoInstance());
+  useEffect(() => {
+    if (monaco) return;
+    const loading = loader.init();
+    loading.then(setMonaco).catch((error: { type?: string }) => {
+      if (error?.type !== 'cancelation') logger.error('[Editor] Monaco failed to load:', error);
+    });
+    return () => loading.cancel();
+  }, [monaco]);
+  return monaco;
+}
 
 // Module-level, session-scoped: ensures `code_edited` fires at most once per
 // project per session, regardless of how many files are edited or how many
@@ -49,6 +68,9 @@ interface OpenFile {
 }
 
 export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorProps) {
+  const t = useTranslations('editor');
+  const tc = useTranslations('common');
+  const tw = useTranslations('workspace');
   const [openFiles, setOpenFiles] = useState<Map<string, OpenFile>>(new Map());
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const { resolvedTheme } = useTheme();
@@ -56,7 +78,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
   const savingPathsRef = React.useRef<Set<string>>(new Set());
 
   // TypeScript IntelliSense for React projects
-  const monacoInstance = useMonaco();
+  const monacoInstance = useLoadedMonaco();
   const monacoRef = useRef(monacoInstance);
   useEffect(() => { monacoRef.current = monacoInstance; }, [monacoInstance]);
   useTypescriptIntelliSense(projectId, runtime, monacoRef);
@@ -176,7 +198,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
 
     const file = openFiles.get(path);
     if (file?.modified) {
-      if (!confirm(`Close ${file.file.name} without saving?`)) {
+      if (!confirm(t('confirmCloseUnsaved', { name: file.file.name }))) {
         return;
       }
     }
@@ -268,6 +290,20 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
     };
   }, [handleKeyDown]);
 
+  useEffect(() => {
+    const flush = (event: Event) => {
+      const waiters = (event as CustomEvent<{ waiters?: Promise<void>[] }>).detail?.waiters;
+      for (const [path, openFile] of openFiles.entries()) {
+        if (openFile.modified) {
+          const done = saveFile(path);
+          waiters?.push(done);
+        }
+      }
+    };
+    window.addEventListener('osw-flush-editor', flush);
+    return () => window.removeEventListener('osw-flush-editor', flush);
+  }, [openFiles, saveFile]);
+
   const getMediaDataUrl = (file: OpenFile): string => {
     const mime = getSpecificMimeType(file.file.path);
     const content = file.file.content ?? file.content;
@@ -281,7 +317,10 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
     return `data:${mime};base64,${content}`;
   };
 
-  const getFileType = (path: string) => {
+  // Content decides whether a file is editable, the extension only decides how to present it.
+  // A path-only guess meant any format nobody had listed fell through to the text editor, which
+  // now renders an ArrayBuffer as garbage.
+  const getFileType = (path: string, content?: string | ArrayBuffer) => {
     const ext = path.split('.').pop()?.toLowerCase();
     
     if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'ico'].includes(ext || '')) {
@@ -308,18 +347,93 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
       'yaml': 'yaml',
       'yml': 'yaml',
       'py': 'python',
-      'lua': 'lua'
+      'lua': 'lua',
+      // Frameworks already storable before this list caught up with them.
+      'jsx': 'javascript',
+      'svelte': 'html',
+      'vue': 'html',
+      'hbs': 'handlebars',
+      'handlebars': 'handlebars',
+      // Languages with no runtime here. Editing and highlighting them is independent of running
+      // them: the file is text, and it runs wherever you take it.
+      'php': 'php',
+      'phtml': 'php',
+      'java': 'java',
+      'sql': 'sql',
+      'rb': 'ruby',
+      'go': 'go',
+      'rs': 'rust',
+      'c': 'c',
+      'h': 'c',
+      'cpp': 'cpp',
+      'hpp': 'cpp',
+      'cs': 'csharp',
+      'kt': 'kotlin',
+      'swift': 'swift',
+      'dart': 'dart',
+      'scala': 'scala',
+      'pl': 'perl',
+      'r': 'r',
+      'sh': 'shell',
+      'bash': 'shell',
+      'zsh': 'shell',
+      'fish': 'shell',
+      'bat': 'bat',
+      'ps1': 'powershell',
+      'scss': 'scss',
+      'sass': 'scss',
+      'less': 'less',
+      'graphql': 'graphql',
+      'gql': 'graphql',
+      // No Monaco grammar ships for these; an unknown id simply renders unhighlighted.
+      'toml': 'ini',
+      'ini': 'ini',
+      'cfg': 'ini',
+      'conf': 'ini',
+      'env': 'ini',
+      'properties': 'ini',
+      'jsonc': 'json',
+      'json5': 'json',
+      'ejs': 'html',
+      'erb': 'html',
+      'twig': 'html',
+      'njk': 'html',
+      'liquid': 'html',
+      'mustache': 'html',
+      'astro': 'html',
+      'csv': 'plaintext',
+      'tsv': 'plaintext',
+      'log': 'plaintext',
+      'diff': 'plaintext',
+      'patch': 'plaintext',
+      'rst': 'plaintext',
+      'adoc': 'plaintext',
+      'tex': 'plaintext',
+      'mk': 'plaintext'
     };
+
+    // Extensionless text files, matched on the whole name.
+    const byFilename: Record<string, string> = {
+      'dockerfile': 'dockerfile',
+      'containerfile': 'dockerfile',
+      'makefile': 'plaintext',
+      'jenkinsfile': 'plaintext',
+      'caddyfile': 'plaintext',
+    };
+    const filename = path.split('/').pop()?.toLowerCase() || '';
+    if (byFilename[filename]) {
+      return { type: 'text', language: byFilename[filename] };
+    }
     
     if (textExtensions[ext || '']) {
       return { type: 'text', language: textExtensions[ext || ''] };
     }
     
-    const binaryExtensions = ['zip', 'tar', 'gz', 'exe', 'bin', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
-    if (binaryExtensions.includes(ext || '')) {
+    // Anything whose content is not text cannot be edited, whatever its extension says.
+    if (content !== undefined && typeof content !== 'string') {
       return { type: 'unsupported', language: 'plaintext' };
     }
-    
+
     return { type: 'text', language: 'plaintext' };
   };
   
@@ -333,7 +447,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
     <div className="h-full flex flex-col">
       <PanelHeader
         icon={Code2}
-        title="Code Editor"
+        title={tw('tabs.codeEditor')}
         color="var(--button-editor-active)"
         onClose={onClose}
         panelKey="editor"
@@ -345,7 +459,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
             onClick={() => saveFile(activeFilePath!)}
           >
             <Save className="h-2.5 w-2.5 md:h-3 md:w-3" />
-            <span className="text-xs">Save</span>
+            <span className="text-xs">{tc('actions.save')}</span>
           </Button>
         )}
       />
@@ -355,8 +469,8 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
           <div className="text-center space-y-3">
             <FileCode className="h-12 w-12 mx-auto opacity-50" />
             <div className="space-y-1">
-              <p className="text-base font-medium">No files open</p>
-              <p className="text-sm">Select a file from the explorer to edit</p>
+              <p className="text-base font-medium">{t('noFilesOpen')}</p>
+              <p className="text-sm">{t('selectFile')}</p>
             </div>
           </div>
         </div>
@@ -395,7 +509,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
           {activeFile && (
             <div className="flex-1 border-t">
               {(() => {
-                const fileType = getFileType(activeFile.file.path);
+                const fileType = getFileType(activeFile.file.path, activeFile.file.content);
                 
                 if (fileType.type === 'image') {
                   return (
@@ -403,7 +517,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
                       <div className="text-center space-y-4 max-w-2xl">
                         <ImageIcon className="h-12 w-12 mx-auto text-muted-foreground" />
                         <div className="space-y-2">
-                          <h3 className="text-lg font-medium">Image Preview</h3>
+                          <h3 className="text-lg font-medium">{t('imagePreview')}</h3>
                           <p className="text-sm text-muted-foreground">
                             {activeFile.file.name}
                           </p>
@@ -426,7 +540,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
                           />
                         </div>
                         <p className="text-xs text-muted-foreground">
-                          Image files cannot be edited in the text editor
+                          {t('imageNotEditable')}
                         </p>
                       </div>
                     </div>
@@ -439,7 +553,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
                       <div className="text-center space-y-4 max-w-2xl w-full">
                         <Film className="h-12 w-12 mx-auto text-muted-foreground" />
                         <div className="space-y-2">
-                          <h3 className="text-lg font-medium">Video Preview</h3>
+                          <h3 className="text-lg font-medium">{t('videoPreview')}</h3>
                           <p className="text-sm text-muted-foreground">
                             {activeFile.file.name}
                           </p>
@@ -462,7 +576,7 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
                           />
                         </div>
                         <p className="text-xs text-muted-foreground">
-                          Video files cannot be edited in the text editor
+                          {t('videoNotEditable')}
                         </p>
                       </div>
                     </div>
@@ -475,13 +589,12 @@ export function MultiTabEditor({ projectId, runtime, onClose }: MultiTabEditorPr
                       <div className="text-center space-y-4">
                         <AlertCircle className="h-12 w-12 mx-auto text-muted-foreground" />
                         <div className="space-y-2">
-                          <h3 className="text-lg font-medium">Unsupported File Type</h3>
+                          <h3 className="text-lg font-medium">{t('unsupportedType')}</h3>
                           <p className="text-sm text-muted-foreground">
                             {activeFile.file.name}
                           </p>
                           <p className="text-sm text-muted-foreground max-w-md">
-                            This file type is not supported for editing in the text editor.
-                            Binary files and certain document formats cannot be displayed here.
+                            {t('unsupportedTypeHint')}
                           </p>
                         </div>
                       </div>

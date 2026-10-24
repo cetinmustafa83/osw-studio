@@ -1,6 +1,8 @@
 import { PublishSettings } from '../vfs/types';
 import { generateTrackingScript } from '../analytics/tracking-script';
 import { generateConsentBanner } from './consent-banner';
+import { generateReviewWidget, REVIEW_WIDGET_MARKER } from './review-widget';
+import { escapeHtml } from './escape-html';
 
 export interface HtmlProcessingOptions {
   publishSettings: PublishSettings;
@@ -8,10 +10,13 @@ export interface HtmlProcessingOptions {
   baseUrl: string;
   deploymentId: string;
   hasEdgeFunctions?: boolean;
+  /** Set only by the review build pass. See step 8 in processHtml. */
+  reviewWidget?: boolean;
 }
 
 /**
- * Injects scripts, CDN links, SEO meta tags, analytics, and compliance banner into HTML
+ * Injects scripts, CDN links, SEO meta tags, analytics, compliance banner, and — on the review
+ * build pass only — the review comment widget into HTML
  *
  * Note: Under construction mode is handled separately by serving a dedicated page,
  * not by overlaying content
@@ -44,11 +49,53 @@ export function processHtml(html: string, options: HtmlProcessingOptions): strin
   // 7. Inject compliance banner (if enabled)
   processed = injectComplianceBanner(processed, deploymentId, publishSettings);
 
+  // 8. Review comment widget. Opt-in per build pass, never conditional on runtime state, so the
+  //    public build cannot emit it by misconfiguration.
+  if (options.reviewWidget) {
+    processed = injectReviewWidget(processed, deploymentId);
+  }
+
   return processed;
+}
+
+/** A head tag the SEO settings can set: the title, a <meta> by name or property, or a <link> by rel. */
+type HeadTag = { title: true } | { meta: 'name' | 'property'; key: string } | { link: string };
+
+/** The tag's pattern, whatever the order of its attributes and whichever quotes they use. */
+function headTagPattern(tag: HeadTag): RegExp {
+  if ('title' in tag) return /<title\b[^>]*>[\s\S]*?<\/title>[ \t]*\n?/gi;
+  const [el, attr, value] = 'meta' in tag ? ['meta', tag.meta, tag.key] : ['link', 'rel', tag.link];
+  const v = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`<${el}\\b[^>]*\\s${attr}\\s*=\\s*["']?${v}["']?(?=[\\s/>])[^>]*>[ \\t]*\\n?`, 'gi');
+}
+
+/** Removes these tags from the document's <head>, leaving the body alone. */
+function removeHeadTags(html: string, tags: HeadTag[]): string {
+  const end = html.search(/<\/head>/i);
+  if (end === -1 || tags.length === 0) return html;
+  let head = html.slice(0, end);
+  for (const tag of tags) head = head.replace(headTagPattern(tag), '');
+  return head + html.slice(end);
+}
+
+/** Whether the document's <head> already carries this tag. */
+function headHasTag(html: string, tag: HeadTag): boolean {
+  const end = html.search(/<\/head>/i);
+  return headTagPattern(tag).test(html.slice(0, end === -1 ? html.length : end));
 }
 
 /**
  * Injects SEO meta tags into <head>
+ *
+ * A page's own tag wins over the setting for anything written per page: the title, the description,
+ * keywords, the social image and the canonical URL. The settings are one set for the whole
+ * deployment, so overriding those would give every page in a site the same title and description.
+ * Where the page has no such tag the setting fills it in, and a page that carries one is left with
+ * one rather than two.
+ *
+ * `og:url`, `og:type` and `twitter:card` describe the deployment rather than the page, and
+ * `noindex` / `nofollow` are a deliberate switch over the whole deployment, so those do replace
+ * whatever the page set.
  */
 function injectSeoMetaTags(html: string, settings: PublishSettings, baseUrl: string): string {
   const { seo } = settings;
@@ -57,39 +104,56 @@ function injectSeoMetaTags(html: string, settings: PublishSettings, baseUrl: str
   }
 
   const metaTags: string[] = [];
+  const replaced: HeadTag[] = [];
+
+  /** The setting is a default: used only where the page did not set this tag itself. */
+  const fill = (tag: HeadTag, markup: string) => {
+    if (!headHasTag(html, tag)) metaTags.push(markup);
+  };
+
+  /** The setting is deployment-wide: it replaces the page's tag. */
+  const replace = (tag: HeadTag, markup: string) => {
+    replaced.push(tag);
+    metaTags.push(markup);
+  };
 
   // Basic meta tags
   if (seo.title) {
-    metaTags.push(`<title>${escapeHtml(seo.title)}</title>`);
-    metaTags.push(`<meta property="og:title" content="${escapeHtml(seo.title)}">`);
-    metaTags.push(`<meta name="twitter:title" content="${escapeHtml(seo.title)}">`);
+    fill({ title: true }, `<title>${escapeHtml(seo.title)}</title>`);
   }
-
   if (seo.description) {
-    metaTags.push(`<meta name="description" content="${escapeHtml(seo.description)}">`);
-    metaTags.push(`<meta property="og:description" content="${escapeHtml(seo.description)}">`);
-    metaTags.push(`<meta name="twitter:description" content="${escapeHtml(seo.description)}">`);
+    fill({ meta: 'name', key: 'description' }, `<meta name="description" content="${escapeHtml(seo.description)}">`);
   }
-
   if (seo.keywords && seo.keywords.length > 0) {
-    metaTags.push(`<meta name="keywords" content="${escapeHtml(seo.keywords.join(', '))}">`);
+    fill({ meta: 'name', key: 'keywords' }, `<meta name="keywords" content="${escapeHtml(seo.keywords.join(', '))}">`);
   }
 
-  // Open Graph
+  // Open Graph and Twitter. `ogTitle` / `ogDescription` are the social wording where they are set,
+  // which is what the OG Title and OG Description fields offer; otherwise the page's own meta text
+  // is reused. Twitter reads the same values, so setting one does not leave the other disagreeing.
+  const socialTitle = seo.ogTitle || seo.title;
+  const socialDescription = seo.ogDescription || seo.description;
+
+  if (socialTitle) {
+    fill({ meta: 'property', key: 'og:title' }, `<meta property="og:title" content="${escapeHtml(socialTitle)}">`);
+    fill({ meta: 'name', key: 'twitter:title' }, `<meta name="twitter:title" content="${escapeHtml(socialTitle)}">`);
+  }
+  if (socialDescription) {
+    fill({ meta: 'property', key: 'og:description' }, `<meta property="og:description" content="${escapeHtml(socialDescription)}">`);
+    fill({ meta: 'name', key: 'twitter:description' }, `<meta name="twitter:description" content="${escapeHtml(socialDescription)}">`);
+  }
   if (seo.ogImage) {
-    metaTags.push(`<meta property="og:image" content="${escapeHtml(seo.ogImage)}">`);
-    metaTags.push(`<meta name="twitter:image" content="${escapeHtml(seo.ogImage)}">`);
+    fill({ meta: 'property', key: 'og:image' }, `<meta property="og:image" content="${escapeHtml(seo.ogImage)}">`);
+    fill({ meta: 'name', key: 'twitter:image' }, `<meta name="twitter:image" content="${escapeHtml(seo.ogImage)}">`);
   }
 
-  metaTags.push(`<meta property="og:url" content="${escapeHtml(baseUrl)}">`);
-  metaTags.push(`<meta property="og:type" content="website">`);
-
-  // Twitter Card
-  metaTags.push(`<meta name="twitter:card" content="summary_large_image">`);
+  replace({ meta: 'property', key: 'og:url' }, `<meta property="og:url" content="${escapeHtml(baseUrl)}">`);
+  replace({ meta: 'property', key: 'og:type' }, `<meta property="og:type" content="website">`);
+  replace({ meta: 'name', key: 'twitter:card' }, `<meta name="twitter:card" content="${seo.twitterCard === 'summary' ? 'summary' : 'summary_large_image'}">`);
 
   // Canonical URL
   if (seo.canonical) {
-    metaTags.push(`<link rel="canonical" href="${escapeHtml(seo.canonical)}">`);
+    fill({ link: 'canonical' }, `<link rel="canonical" href="${escapeHtml(seo.canonical)}">`);
   }
 
   // Robots directives
@@ -97,11 +161,10 @@ function injectSeoMetaTags(html: string, settings: PublishSettings, baseUrl: str
   if (seo.noIndex) robotsDirectives.push('noindex');
   if (seo.noFollow) robotsDirectives.push('nofollow');
   if (robotsDirectives.length > 0) {
-    metaTags.push(`<meta name="robots" content="${robotsDirectives.join(', ')}">`);
+    replace({ meta: 'name', key: 'robots' }, `<meta name="robots" content="${robotsDirectives.join(', ')}">`);
   }
 
-  // Inject into <head>
-  return injectIntoHead(html, metaTags.join('\n    '));
+  return injectIntoHead(removeHeadTags(html, replaced), metaTags.join('\n    '));
 }
 
 /**
@@ -269,6 +332,16 @@ function injectComplianceBanner(html: string, deploymentId: string, settings: Pu
 }
 
 /**
+ * Inject the review comment widget (review build pass only). Idempotent: a second host would be
+ * found first by the script instance the second copy carries, and attachShadow on an element that
+ * already has a shadow root throws, taking the whole widget down.
+ */
+function injectReviewWidget(html: string, deploymentId: string): string {
+  if (html.includes(REVIEW_WIDGET_MARKER)) return html;
+  return injectBeforeBodyClose(html, generateReviewWidget(deploymentId));
+}
+
+/**
  * Helper to inject content before </body>
  */
 function injectBeforeBodyClose(html: string, content: string): string {
@@ -290,6 +363,11 @@ function injectBeforeBodyClose(html: string, content: string): string {
 /**
  * Inject edge function interceptor script into <head>
  * Routes fetch/form requests to edge function API endpoints
+ *
+ * `/review/` is excluded alongside `/api/`: the whole prefix is reserved for the review copy and
+ * its comment API (lib/review/api-base.ts), so on a published page nothing under it is ever a call
+ * the customer meant for an edge function. The widget addresses that API absolutely and so already
+ * passes the check above, but a relative call added there later must not be silently re-routed.
  */
 function injectEdgeFunctionInterceptor(html: string, deploymentId: string): string {
   if (!deploymentId) {
@@ -298,22 +376,8 @@ function injectEdgeFunctionInterceptor(html: string, deploymentId: string): stri
 
   // Minified interceptor script for production
   const interceptorScript = `<script>
-(function(){var s="${deploymentId}";function e(u){if(!u||typeof u!=="string")return false;if(u.startsWith("http://")||u.startsWith("https://")||u.startsWith("blob:")||u.startsWith("data:")||u.startsWith("//")||u.startsWith("#"))return false;if(u.startsWith("/api/"))return false;var p=u.split("?")[0].split("#")[0];var l=p.split("/").pop()||"";if(l.includes("."))return false;return true}function a(u){var p=u;if(!p.startsWith("/"))p="/"+p;return"/api/deployments/"+s+"/functions"+p}var f=window.fetch;window.fetch=function(i,o){var u=typeof i==="string"?i:i.url;if(e(u))return f(a(u),o);return f(i,o)};var X=window.XMLHttpRequest;window.XMLHttpRequest=function(){var x=new X();var op=x.open;x.open=function(m,u){if(e(u))return op.call(this,m,a(u));return op.apply(this,arguments)};return x};document.addEventListener("submit",function(ev){var fm=ev.target;if(!(fm instanceof HTMLFormElement))return;var ac=fm.getAttribute("action")||"";if(!e(ac))return;ev.preventDefault();var m=(fm.method||"POST").toUpperCase();var fd=new FormData(fm);var d={};fd.forEach(function(v,k){d[k]=v});fetch(a(ac),{method:m,headers:{"Content-Type":"application/json"},body:m!=="GET"?JSON.stringify(d):undefined}).then(function(r){return r.json().catch(function(){return r.text()})}).then(function(r){var ev=new CustomEvent("edge-function-response",{detail:{action:ac,result:r}});fm.dispatchEvent(ev);document.dispatchEvent(ev)}).catch(function(err){console.error("[Edge Function]",err);var ev=new CustomEvent("edge-function-error",{detail:{action:ac,error:err.message}});fm.dispatchEvent(ev);document.dispatchEvent(ev)})},true)})();
+(function(){var s="${deploymentId}";function e(u){if(!u||typeof u!=="string")return false;if(u.startsWith("http://")||u.startsWith("https://")||u.startsWith("blob:")||u.startsWith("data:")||u.startsWith("//")||u.startsWith("#"))return false;if(u.startsWith("/api/")||u.startsWith("/review/"))return false;var p=u.split("?")[0].split("#")[0];var l=p.split("/").pop()||"";if(l.includes("."))return false;return true}function a(u){var p=u;if(!p.startsWith("/"))p="/"+p;return"/api/deployments/"+s+"/functions"+p}var f=window.fetch;window.fetch=function(i,o){var u=typeof i==="string"?i:i.url;if(e(u))return f(a(u),o);return f(i,o)};var X=window.XMLHttpRequest;window.XMLHttpRequest=function(){var x=new X();var op=x.open;x.open=function(m,u){if(e(u))return op.call(this,m,a(u));return op.apply(this,arguments)};return x};document.addEventListener("submit",function(ev){var fm=ev.target;if(!(fm instanceof HTMLFormElement))return;var ac=fm.getAttribute("action")||"";if(!e(ac))return;ev.preventDefault();var m=(fm.method||"POST").toUpperCase();var fd=new FormData(fm);var d={};fd.forEach(function(v,k){d[k]=v});fetch(a(ac),{method:m,headers:{"Content-Type":"application/json"},body:m!=="GET"?JSON.stringify(d):undefined}).then(function(r){return r.json().catch(function(){return r.text()})}).then(function(r){var ev=new CustomEvent("edge-function-response",{detail:{action:ac,result:r}});fm.dispatchEvent(ev);document.dispatchEvent(ev)}).catch(function(err){console.error("[Edge Function]",err);var ev=new CustomEvent("edge-function-error",{detail:{action:ac,error:err.message}});fm.dispatchEvent(ev);document.dispatchEvent(ev)})},true)})();
 </script>`;
 
   return injectIntoHead(html, interceptorScript);
-}
-
-/**
- * Escape HTML special characters
- */
-function escapeHtml(text: string): string {
-  const map: Record<string, string> = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#039;',
-  };
-  return text.replace(/[&<>"']/g, (char) => map[char]);
 }

@@ -54,3 +54,74 @@ describe('brace expansion respects quotes', () => {
     expect(args).toContain('file3.txt');
   });
 });
+
+describe('control operators written without spaces', () => {
+  // Everything downstream matches operators by whole-token equality, so `600;` hid the `;`
+  // and the pipe splitter then consumed the rest of the line.
+  it('splits a trailing semicolon off the preceding token', () => {
+    expect(parseBashCommand('head -c 600; echo hi')).toEqual([
+      'head', '-c', '600', ';', 'echo', 'hi',
+    ]);
+  });
+
+  it('splits pipes and chain operators written tight', () => {
+    expect(parseBashCommand('cat /a|head -3')).toEqual(['cat', '/a', '|', 'head', '-3']);
+    expect(parseBashCommand('ls&&pwd')).toEqual(['ls', '&&', 'pwd']);
+    expect(parseBashCommand('ls||pwd')).toEqual(['ls', '||', 'pwd']);
+  });
+
+  it('does not read || as two pipes', () => {
+    expect(parseBashCommand('a||b')).toEqual(['a', '||', 'b']);
+  });
+
+  it('leaves operators inside quoted arguments alone', () => {
+    expect(parseBashCommand('echo "a;b"')).toEqual(['echo', 'a;b']);
+    expect(parseBashCommand("rg 'foo|bar' /x")).toEqual(['rg', 'foo|bar', '/x']);
+  });
+
+  it('still splits operators that already had spaces', () => {
+    expect(parseBashCommand('ls ; pwd')).toEqual(['ls', ';', 'pwd']);
+  });
+
+  // The command from the failing session, end to end.
+  it('parses a mixed pipe + semicolon chain the way bash would', () => {
+    expect(parseBashCommand("curl -s localhost/ | head -c 600; echo done")).toEqual([
+      'curl', '-s', 'localhost/', '|', 'head', '-c', '600', ';', 'echo', 'done',
+    ]);
+  });
+});
+
+describe('glued output redirects', () => {
+  it('splits > and >> written without spaces', () => {
+    expect(parseBashCommand('ls>out.txt')).toEqual(['ls', '>', 'out.txt']);
+    expect(parseBashCommand('cat /a>>/b')).toEqual(['cat', '/a', '>>', '/b']);
+    expect(parseBashCommand('echo hi>/f.txt')).toEqual(['echo', 'hi', '>', '/f.txt']);
+  });
+
+  // Unquoted markup is far commoner here than an unspaced redirect. Splitting it would hand
+  // extractRedirect a `>` and quietly create a file named after the next fragment.
+  it('leaves tokens containing < alone', () => {
+    expect(parseBashCommand('echo <p>hi</p>')).toEqual(['echo', '<p>hi</p>']);
+    expect(parseBashCommand('echo <br/>')).toEqual(['echo', '<br/>']);
+  });
+
+  it('leaves a trailing > with no target alone', () => {
+    expect(parseBashCommand('echo -->')).toEqual(['echo', '-->']);
+  });
+
+  // stripBashRedirects matches these as whole tokens; splitting would turn 2>/dev/null into a
+  // real redirect and write /dev/null into the VFS.
+  it('leaves fd redirects intact', () => {
+    expect(parseBashCommand('build 2>/dev/null')).toEqual(['build', '2>/dev/null']);
+    expect(parseBashCommand('build 2>&1')).toEqual(['build', '2>&1']);
+    expect(parseBashCommand('build 1>>/log')).toEqual(['build', '1>>/log']);
+  });
+
+  it('leaves quoted redirects alone', () => {
+    expect(parseBashCommand('echo "a>b"')).toEqual(['echo', 'a>b']);
+  });
+
+  it('handles a redirect glued onto a chained command', () => {
+    expect(parseBashCommand('ls;cat /a>/b')).toEqual(['ls', ';', 'cat', '/a', '>', '/b']);
+  });
+});

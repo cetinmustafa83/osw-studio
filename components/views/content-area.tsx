@@ -17,8 +17,9 @@ import { DashboardView } from './dashboard-view';
 interface ContentAreaProps {
   view: string;
   workspaceId?: string;
-  onProjectSelect: (project: Project) => void;
-  settingsTab?: 'model' | 'application';
+  /** `previewPath` opens the workspace preview on that page rather than the entry point. */
+  onProjectSelect: (project: Project, previewPath?: string) => void;
+  settingsTab?: string;
   onNavigate?: (view: string) => void;
   onStartTour?: () => void;
   autoCreateProject?: boolean;
@@ -64,7 +65,7 @@ export function ContentArea({
     case 'deployments':
       return <DeploymentsView onProjectSelect={onProjectSelect} workspaceId={workspaceId} />;
     case 'users':
-      return <UsersView />;
+      return <UsersView workspaceId={workspaceId} />;
     case 'workspaces':
       return <WorkspacesView />;
     case 'templates':
@@ -76,7 +77,7 @@ export function ContentArea({
     case 'docs':
       return <DocsView />;
     case 'settings':
-      return <SettingsView tab={settingsTab} />;
+      return <SettingsView tab={settingsTab} workspaceId={workspaceId} />;
     default:
       return <ProjectsView onProjectSelect={onProjectSelect} />;
   }

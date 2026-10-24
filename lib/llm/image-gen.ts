@@ -7,6 +7,8 @@
 import type { ProviderId } from '@/lib/llm/providers/types';
 import { apiFetch } from '@/lib/api/backend-status';
 import { logger } from '@/lib/utils';
+import { configManager } from '@/lib/config/storage';
+import type { ModelRef, ResolvedAssignment } from '@/lib/llm/models/assignment';
 
 export interface GenerateImageOptions {
   provider: ProviderId;
@@ -16,6 +18,8 @@ export interface GenerateImageOptions {
   aspectRatio?: string; // e.g. "16:9", "1:1"
   imageSize?: string;   // e.g. "0.5K", "1K", "2K", "4K"
   modalities?: string[]; // model's declared output modalities, e.g. ['image'] or ['image','text']
+  /** The run's abort signal, so Stop cancels an image still being generated. */
+  signal?: AbortSignal;
 }
 
 export interface GeneratedImage {
@@ -23,8 +27,29 @@ export interface GeneratedImage {
   mimeType: string;  // e.g. "image/png"
 }
 
+/**
+ * The model an assignment generates images with, and its declared output modalities, or null when
+ * it has none: image generation off, or "reuse the agent" with an agent model that outputs no
+ * images. Read in the browser, where the model catalogue and the keys are.
+ */
+export function imageModelFor(
+  assignment: ResolvedAssignment,
+  config: Pick<typeof configManager, 'getCachedModels'> = configManager,
+): { ref: ModelRef; modalities?: string[] } | null {
+  const imageGen = assignment.imageGen;
+  if (!imageGen) return null;
+  const ref = imageGen === 'agent' ? assignment.agent : imageGen;
+  const modalities = config.getCachedModels(ref.provider)?.models
+    ?.find((m: { id: string; outputModalities?: string[] }) => m.id === ref.model)?.outputModalities;
+  if (imageGen === 'agent' && !modalities?.includes('image')) return null;
+  return { ref, ...(modalities?.length ? { modalities } : {}) };
+}
+
 /** Throws on failure so the caller can surface the message to the agent. */
 export async function generateImage(opts: GenerateImageOptions): Promise<GeneratedImage> {
+  const apiKey = opts.provider === 'openai-codex' && typeof window !== 'undefined'
+    ? await (await import('@/lib/auth/codex-auth')).ensureValidCodexToken()
+    : opts.apiKey;
   const image_config: Record<string, string> = {};
   if (opts.aspectRatio) image_config.aspect_ratio = opts.aspectRatio;
   if (opts.imageSize) image_config.image_size = opts.imageSize;
@@ -32,9 +57,10 @@ export async function generateImage(opts: GenerateImageOptions): Promise<Generat
   const response = await apiFetch('/api/generate-image', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: opts.signal,
     body: JSON.stringify({
       provider: opts.provider,
-      apiKey: opts.apiKey,
+      apiKey,
       model: opts.model,
       prompt: opts.prompt,
       image_config,

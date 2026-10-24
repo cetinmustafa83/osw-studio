@@ -27,7 +27,6 @@ export async function GET(
     }
 
     const settings = {
-      enabled: deployment.enabled,
       underConstruction: deployment.underConstruction,
       customDomain: deployment.customDomain,
       headScripts: deployment.headScripts,
@@ -73,9 +72,15 @@ export async function PUT(
       );
     }
 
+    // `review` is deliberately absent from this allowlist, and adding it as a bare
+    // `body.review ?? existing` clause would be a bug: this route has no `mergeReviewConfig`, so a
+    // body carrying a review block that has been through `toPublicDeployment` — which strips
+    // `passwordHash` — would write it back without one and silently unlock the review site. Review
+    // mode is edited through the deployment route, which merges the block and strips the hash on
+    // the way out. Omitting it here is what keeps this handler non-destructive: the spread below
+    // carries the stored block through untouched.
     const updatedDeployment = {
       ...existingDeployment,
-      enabled: body.enabled ?? existingDeployment.enabled,
       underConstruction: body.underConstruction ?? existingDeployment.underConstruction,
       customDomain: body.customDomain ?? existingDeployment.customDomain,
       headScripts: body.headScripts ?? existingDeployment.headScripts,
@@ -93,7 +98,6 @@ export async function PUT(
     }
 
     const settings = {
-      enabled: updatedDeployment.enabled,
       underConstruction: updatedDeployment.underConstruction,
       customDomain: updatedDeployment.customDomain,
       headScripts: updatedDeployment.headScripts,

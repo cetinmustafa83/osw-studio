@@ -18,6 +18,7 @@ Server Mode adds:
 - Project sync between browser and server
 - Server-side generation (AI tasks continue if browser disconnects, reattach on reconnect)
 - Built-in analytics and compliance features
+- An optional MCP connector so an outside agent can work on a workspace (see [MCP Server](?doc=mcp-server))
 
 ---
 
@@ -46,10 +47,11 @@ Server Mode adds:
 - Local persistence (no external database)
 - Admin authentication
 - Multiple deployments per project
-- Static site publishing at `/deployments/{id}/`
+- Static site publishing at `/deployments/{id}/`, or on its own address (see [Where Published Sites Are Served](?doc=server-mode#where-published-sites-are-served))
 - Built-in analytics
 - Project sync (browser <-> server)
 - Server-side generation (close browser, AI keeps working)
+- Optional MCP connector for outside agents
 - Requires persistent file system
 - Requires server hosting
 
@@ -84,8 +86,14 @@ ANALYTICS_SECRET=your_analytics_secret_here
 # Optional: Secrets encryption (generate with: node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")
 SECRETS_ENCRYPTION_KEY=your_encryption_key_here
 
-# Optional: App URL (for SEO/sitemaps)
+# Optional: App URL (the studio's address; used for SEO/sitemaps and origin checks)
 NEXT_PUBLIC_APP_URL=https://your-domain.com
+
+# Optional: a separate address for published sites (see "Where Published Sites Are Served")
+# SITES_ORIGIN=https://sites.example.com
+
+# Optional: MCP connector for outside agents (Claude Code, Cursor, …)
+# MCP_ENABLED=true
 ```
 
 ### 2. Start Server
@@ -104,7 +112,7 @@ SQLite databases are created automatically:
 
 - **Studio**: http://localhost:3000/
 - **Admin panel**: http://localhost:3000/admin/login
-- **Published sites**: http://localhost:3000/deployments/{id}/
+- **Published sites**: http://localhost:3000/deployments/{id}/ when no separate address is set. See [Where Published Sites Are Served](#where-published-sites-are-served).
 
 **On first visit**, you'll be prompted to create an admin account. After login, you'll land on the **Dashboard** with server stats and traffic metrics.
 
@@ -125,8 +133,8 @@ When you select a deployment from the **Deployment Selector** dropdown (in the w
 
 This hidden folder contains:
 - **db/schema.sql** - Database schema (read-only, use `sqlite3` for DDL)
-- **edge-functions/*.json** - Edge functions (editable via shell commands)
-- **server-functions/*.json** - Server functions (editable via shell commands)
+- **edge-functions/*.json** - Edge functions (editable via bash commands)
+- **server-functions/*.json** - Server functions (editable via bash commands)
 - **secrets/*.json** - Secret placeholders (editable - AI creates, user sets values in admin UI)
 
 These files are:
@@ -200,7 +208,7 @@ For bulk operations or troubleshooting, use the Sync button in the sidebar. This
 
 1. Download the installer for your platform from [GitHub Releases](https://github.com/o-stahl/osw-studio/releases)
 2. Install and launch — authentication is bypassed for the single local user
-3. Published sites are served locally at `http://localhost:3000/deployments/{id}/`
+3. Published sites are served on a second local port, e.g. `http://localhost:30012/deployments/{id}/`, so their scripts do not run on the studio's address
 
 **Best for**: Personal use, local development, and evaluating Server Mode features without provisioning a server.
 
@@ -229,8 +237,9 @@ For bulk operations or troubleshooting, use the Sync button in the sidebar. This
      ```
      NEXT_PUBLIC_SERVER_MODE=true
      SESSION_SECRET=<generate>
-     NEXT_PUBLIC_APP_URL=${{ RAILWAY_PUBLIC_DOMAIN }}
+     NEXT_PUBLIC_APP_URL=https://${{ RAILWAY_PUBLIC_DOMAIN }}
      ```
+   - With only the Railway domain, published sites are served from the studio's address. To serve them separately, add a second domain to the service and set `SITES_ORIGIN` to it.
 
 4. **Deploy:**
    - Railway auto-deploys on push
@@ -259,6 +268,55 @@ For bulk operations or troubleshooting, use the Sync button in the sidebar. This
 
 ---
 
+## Where Published Sites Are Served
+
+A published site runs code you did not write line by line: what the AI wrote, an imported template, a widget a client asked for. If it is served from the same address as the studio, its scripts run with the access of whoever opens it. They can call the studio's API with that person's session and read the API keys the studio keeps in their browser. OSW Studio can serve published sites from a different address than the studio, and does so when the install is set up for it.
+
+| Set-up | Where sites are served | What to configure |
+|--------|-----------------------|-------------------|
+| Server with neither of the below (the default) | The studio's own address, at `/deployments/{id}/` | Nothing, but the Deployments view shows a warning |
+| Server with a sites address (`SITES_ORIGIN`) | `https://sites.example.com/deployments/{id}/` | One DNS record, a certificate and one setting |
+| Server with subdomains (`STATIC_PROXY=true` and Caddy) | Each site on its own subdomain or custom domain | Caddy with the generated Caddyfile (see below) |
+| Desktop app | A second local port, e.g. `http://localhost:30012/deployments/{id}/` | Nothing; the port is chosen when the app starts |
+
+When sites have their own address, links to `/deployments/{id}/` and `/review/{id}/` on the studio's address redirect to it, so links shared before keep working. The site's address answers only site paths: its pages, its review copy, its edge functions and the analytics collector. The studio's API is not answered there; its public static files (icons, scripts) are.
+
+### Setting up a sites address
+
+With the Nginx set-up from the [VPS Deployment guide](?doc=vps-deployment):
+
+1. Add a DNS record for the sites address (for example `sites.example.com`) pointing at the same server.
+2. Add a certificate for it: `sudo certbot --nginx -d sites.example.com`.
+3. Add `SITES_ORIGIN=https://sites.example.com` to `.env`, and set `NEXT_PUBLIC_APP_URL` to the address you open the studio on. Without it the studio's address keeps serving sites. `NEXT_PUBLIC_APP_URL` is read when the app is built, so run `npm run build` before restarting if you set or change it.
+4. Republish your sites, so their sitemaps and canonical URLs use the new address.
+
+The guide's Nginx configuration answers any host name and passes the `Host` header through. Any proxy in front of OSW Studio must do the same (`proxy_set_header Host $host;` in Nginx). Otherwise the app cannot tell the two addresses apart and the redirect loops.
+
+A separate domain (such as `example-sites.com`) keeps sites further from the studio than a subdomain of the studio's own domain. Browsers treat subdomains of one domain as the same site for cookies, so a subdomain relies on the browser's cross-origin rules and the studio's origin checks rather than on cookies staying apart.
+
+### Setting up subdomains
+
+With `STATIC_PROXY=true`, OSW Studio writes a Caddyfile that serves each deployment from its own subdomain (`{slug}.{your instance domain}`) or custom domain, and reloads Caddy when it changes. It needs:
+
+- `NEXT_PUBLIC_APP_URL` set to the studio's address, which the subdomains hang off
+- wildcard DNS for `*.{your instance domain}` pointing at the server
+- a Caddy build with the Cloudflare DNS module and `CLOUDFLARE_API_TOKEN`, for the wildcard certificate
+- Caddy's admin API on `localhost:2019`
+- a Caddyfile the app can write (`CADDYFILE_PATH`, default `/etc/caddy/Caddyfile`)
+
+### Review copies
+
+A site's review copy is served from the site's address too, or from the sites address for a site whose custom domain is not served by Caddy. Clients use it as before. Workspace members reply from the Review tab in the studio, which shows the team badge. On the review copy itself they are visitors like anyone else.
+
+### Limits of each set-up
+
+- **The default shares the studio's address.** A site's scripts can act as whoever opens it in the studio. That is a reasonable choice when you write or check every site you host and you are the only person using the studio.
+- **A sites address is shared by every site on it.** In a visitor's browser, one site's scripts can read another site's storage, and can post review comments as a visitor who has a review copy open. The desktop app's sites port is shared the same way. Use subdomains when the sites on an instance belong to different people.
+- **The wildcard subdomain answers any deployment by path.** With `STATIC_PROXY`, a subdomain no deployment uses still answers `/deployments/{id}/` for any deployment, on its own address.
+- **The desktop app has no login.** While it is open, any program on the same computer can use its local API.
+
+---
+
 ## Environment Variables
 
 | Variable | Required | Description |
@@ -269,11 +327,15 @@ For bulk operations or troubleshooting, use the Sync button in the sidebar. This
 | `ANALYTICS_SECRET` | No | Secret for analytics API |
 | `SECRETS_ENCRYPTION_KEY` | No | 256-bit key for encrypting secrets |
 | `SECURE_COOKIES` | No | Set to `false` to allow insecure cookies (pre-SSL only) |
-| `NEXT_PUBLIC_APP_URL` | No | Base URL for SEO/sitemaps |
+| `NEXT_PUBLIC_APP_URL` | No | The studio's address. Used for SEO, sitemaps and origin checks, and for site subdomains with `STATIC_PROXY` |
+| `SITES_ORIGIN` | No | A separate address to serve published sites from, e.g. `https://sites.example.com`. See [Where Published Sites Are Served](#where-published-sites-are-served) |
+| `STATIC_PROXY` | No | Set to `true` when Caddy serves each site on its own subdomain or custom domain (the generated Caddyfile) |
+| `ALLOWED_ORIGINS` | No | Comma-separated origins allowed to send write requests to the API, for a reverse proxy that rewrites the `Host` header and passes no `X-Forwarded-Host` (requests from other sites are refused with 403) |
 | `REGISTRATION_MODE` | No | `open` to allow user self-registration, `closed` (default) for admin-only provisioning |
 | `NEXT_PUBLIC_REGISTRATION_MODE` | No | Client-side mirror of `REGISTRATION_MODE` |
 | `INSTANCE_API_KEY` | No | Shared secret for machine-to-machine admin API auth |
 | `INSTANCE_ID` | No | Instance identifier for multi-instance setups |
+| `MCP_ENABLED` | No | Set to `true` to expose the MCP connector at `/api/mcp`. See [MCP Server](?doc=mcp-server). |
 
 For multitenancy details, see **[Multitenancy](?doc=multitenancy)**.
 

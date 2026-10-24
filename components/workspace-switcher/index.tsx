@@ -1,5 +1,6 @@
 'use client';
 
+import { useTranslations } from 'next-intl';
 import { useState, useEffect } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { ChevronDown, Building2, Settings } from 'lucide-react';
@@ -12,6 +13,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
+import { writeWorkspaceCookie } from '@/lib/web/workspace-cookie';
 
 interface WorkspaceInfo {
   id: string;
@@ -25,6 +27,8 @@ interface WorkspaceSwitcherProps {
 }
 
 export function WorkspaceSwitcher({ workspaceId }: WorkspaceSwitcherProps) {
+  const tc = useTranslations('common');
+  const ta = useTranslations('admin');
   // Read cached name from localStorage after mount (avoids hydration mismatch)
   const [cachedName, setCachedName] = useState<string | null>(null);
   useEffect(() => {
@@ -64,7 +68,7 @@ export function WorkspaceSwitcher({ workspaceId }: WorkspaceSwitcherProps) {
   const handleSwitch = (newWorkspaceId: string) => {
     const viewMatch = pathname?.match(/\/w\/[^/]+\/(.+)/);
     const currentView = viewMatch?.[1] || 'projects';
-    document.cookie = `osw_workspace=${newWorkspaceId};path=/;max-age=${60 * 60 * 24 * 365}`;
+    writeWorkspaceCookie(newWorkspaceId);
     const ws = workspaces.find(w => w.id === newWorkspaceId);
     if (ws) {
       try { localStorage.setItem('osw-workspace-name', ws.name); } catch {}
@@ -96,7 +100,7 @@ export function WorkspaceSwitcher({ workspaceId }: WorkspaceSwitcherProps) {
           <Button variant="ghost" className="w-full justify-start gap-2 px-3 py-2.5 h-auto rounded-none hover:bg-accent/50">
             <Building2 className="h-4 w-4 text-foreground shrink-0" />
             <span className="truncate font-medium text-sm text-foreground">
-              {currentWorkspace?.name || cachedName || workspaces[0]?.name || 'Workspace'}
+              {currentWorkspace?.name || cachedName || workspaces[0]?.name || tc('labels.workspace')}
             </span>
             <ChevronDown className="h-3 w-3 ml-auto text-muted-foreground shrink-0" />
           </Button>
@@ -119,7 +123,7 @@ export function WorkspaceSwitcher({ workspaceId }: WorkspaceSwitcherProps) {
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={() => router.push('/admin/workspaces')}>
                 <Settings className="h-3.5 w-3.5 mr-2" />
-                Manage Workspaces
+                {ta('manageWorkspaces')}
               </DropdownMenuItem>
             </>
           )}

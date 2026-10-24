@@ -22,7 +22,7 @@ export class SSEEventBus {
     const sseEvent: SSEEvent = {
       id,
       event,
-      data: { ...data, sourceProjectId: projectId },
+      data: { ...data, sourceProjectId: projectId, sourceTaskId: taskId },
       buffered: !isDelta,
     };
 
@@ -75,6 +75,12 @@ export class SSEEventBus {
       this.listeners.set(sessionId, set);
     }
     set.add(listener);
+  }
+
+  /** Whether a client is attached for this account, so a request to it has somewhere to land. */
+  hasListener(sessionId: string): boolean {
+    const set = this.listeners.get(sessionId);
+    return set !== undefined && set.size > 0;
   }
 
   removeListener(sessionId: string, listener: SSEListener): void {

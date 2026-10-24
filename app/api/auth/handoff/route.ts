@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyHandoffToken, createSession, SESSION_COOKIE_NAME, SESSION_DURATION } from '@/lib/auth/session';
+import { verifyHandoffToken, createSession, setSessionOnResponse } from '@/lib/auth/session';
 import { getUserById, getUserDefaultWorkspace } from '@/lib/auth/system-database';
 import { ensureDefaultWorkspace } from '@/lib/auth/default-workspace';
+import { setWorkspaceOnResponse } from '@/lib/web/workspace-cookie';
+import { sanitizeRedirect } from '@/lib/auth/safe-redirect';
 
 const UUID_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-
-function sanitizeRedirect(redirect: string): string {
-  // Only allow relative paths starting with / — block open redirects
-  if (!redirect.startsWith('/') || redirect.startsWith('//')) return '/';
-  return redirect;
-}
 
 export async function GET(request: NextRequest) {
   const token = request.nextUrl.searchParams.get('token');
@@ -38,26 +34,14 @@ export async function GET(request: NextRequest) {
 
   const baseUrl = process.env.NEXT_PUBLIC_APP_URL || request.url;
   const response = NextResponse.redirect(new URL(redirect, baseUrl));
-  response.cookies.set(SESSION_COOKIE_NAME, sessionToken, {
-    httpOnly: true,
-    secure: process.env.SECURE_COOKIES !== 'false' && process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: SESSION_DURATION / 1000,
-    path: '/',
-  });
+  setSessionOnResponse(response, sessionToken);
 
-  // Set osw_workspace cookie — extract workspace ID from redirect URL or use default
+  // Select the workspace: the one in the redirect URL, or the user's default
   const workspaceMatch = redirect.match(/\/w\/([^/]+)\//);
   const extractedId = workspaceMatch?.[1];
   const workspaceId = (extractedId && UUID_REGEX.test(extractedId)) ? extractedId : getUserDefaultWorkspace(user.id);
   if (workspaceId) {
-    response.cookies.set('osw_workspace', workspaceId, {
-      httpOnly: false, // Read client-side by VFS factory, workspace switcher, and tool registry
-      secure: process.env.SECURE_COOKIES !== 'false' && process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 60 * 60 * 24 * 365,
-      path: '/',
-    });
+    setWorkspaceOnResponse(response, workspaceId);
   }
 
   return response;

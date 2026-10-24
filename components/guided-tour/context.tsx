@@ -9,7 +9,6 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { configManager } from '@/lib/config/storage';
 import { GUIDED_TOUR_STEPS } from './steps';
 import {
   GuidedTourEventHandler,
@@ -21,6 +20,7 @@ import { runGuidedDemoEdit, runGuidedFocusDemo } from './demo-runner';
 import { checkpointManager } from '@/lib/vfs/checkpoint';
 import { saveManager } from '@/lib/vfs/save-manager';
 import { track } from '@/lib/telemetry';
+import { toast } from 'sonner';
 
 interface TourWorkspaceData {
   projectId: string | null;
@@ -116,16 +116,18 @@ export function GuidedTourProvider({ children }: { children: React.ReactNode }) 
     try {
       // Create a fresh demo project for the tour
       const { vfs } = await import('@/lib/vfs');
-      const { createProjectFromTemplate } = await import('@/lib/vfs/project-templates');
-      const { DEMO_PROJECT_TEMPLATE } = await import('@/lib/vfs/project-templates');
+      const { createProjectFromTemplate, loadBuiltInProjectTemplate } = await import(
+        '@/lib/vfs/project-templates'
+      );
 
       await vfs.init();
 
+      const demo = await loadBuiltInProjectTemplate('demo');
       const tourDemo = await vfs.createProject(
         'Example Studios (Tour)',
         'Demo project for guided tour'
       );
-      await createProjectFromTemplate(vfs, tourDemo.id, DEMO_PROJECT_TEMPLATE, DEMO_PROJECT_TEMPLATE.assets);
+      await createProjectFromTemplate(vfs, tourDemo.id, demo, demo.assets);
 
       // Store the demo project ID
       setTourDemoProjectId(tourDemo.id);
@@ -205,8 +207,10 @@ export function GuidedTourProvider({ children }: { children: React.ReactNode }) 
         const otherProjects = allProjects.filter(p => p.id !== tourDemoProjectId);
 
         if (otherProjects.length > 0) {
-          // Delete the tour demo project since user has other projects
-          await vfs.deleteProject(tourDemoProjectId);
+          // Delete the tour demo project since user has other projects. In server mode it was
+          // pushed while open, so the server's copy goes too, or the next pull brings it back.
+          const { deleteProjectServerFirst } = await import('@/lib/vfs/auto-sync');
+          await deleteProjectServerFirst(tourDemoProjectId);
 
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('projectsChanged'));
@@ -215,7 +219,9 @@ export function GuidedTourProvider({ children }: { children: React.ReactNode }) 
           }
         }
       } catch (error) {
-        console.error('[GuidedTour] Failed to cleanup tour demo project', error);
+        // A refused server delete keeps the demo project, and says why; anything else only logs.
+        if (error instanceof Error && error.name === 'ServerDeleteRefused') toast.error(error.message);
+        else console.error('[GuidedTour] Failed to cleanup tour demo project', error);
       }
     }
 
@@ -224,7 +230,6 @@ export function GuidedTourProvider({ children }: { children: React.ReactNode }) 
     setStepIndex(0);
     setStepKey((key) => key + 1);
     setStatus(mode === 'finish' ? 'completed' : 'idle');
-    configManager.setHasSeenTour(true);
     demoAbortController.current?.abort();
     workspaceHandlerRef.current = null;
   }, [resetWorkspaceData, tourDemoProjectId, projectList, stepIndex]);

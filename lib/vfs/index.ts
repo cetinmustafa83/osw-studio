@@ -1,4 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
+import { normalizeProjectSettings, resolveRuntime } from './project-settings';
 import JSZip from 'jszip';
 import { logger } from '@/lib/utils';
 import {
@@ -10,6 +11,7 @@ import {
   FILE_SIZE_LIMITS,
 } from './types';
 import { saveManager } from './save-manager';
+import { isTemplatePreviewProject } from './template-preview-marker';
 import { skillsService } from './skills';
 import { StorageAdapter } from './adapters/types';
 import { createClientAdapter } from './adapters/factory';
@@ -17,6 +19,8 @@ import { IndexedDBAdapter } from './adapters/indexeddb-adapter';
 import { getRuntimeConfig } from '@/lib/runtimes/registry';
 import { compileStaticSite } from '@/lib/publishing/compile-static-site';
 import { arrayBufferToBase64, base64ToArrayBuffer } from './binary-encoding';
+import { apiFetch } from '@/lib/api/backend-status';
+import { readWorkspaceCookie } from '@/lib/web/workspace-cookie';
 
 /**
  * A VirtualFile prepared for JSON export. Binary content is base64-encoded and
@@ -26,6 +30,23 @@ import { arrayBufferToBase64, base64ToArrayBuffer } from './binary-encoding';
 export interface ExportedFile extends Omit<VirtualFile, 'content'> {
   content: string | ArrayBuffer;
   encoding?: 'base64';
+}
+
+/**
+ * The path prefixes the VFS manages in memory instead of in the storage adapter: `/.server/`
+ * (project backend context) and `/.skills/` (skills).
+ *
+ * One exported list, because every layer that has to keep such a path out of ordinary storage —
+ * `readFile`, `fileExists`, the archive importer — must agree on what the set is. A second
+ * hardcoded list is how a namespace ends up covered in one place and missed in another, and the
+ * result is not recoverable by the user: a transient path written into the adapter can never be
+ * read back, because `readFile` short-circuits on the prefix and never looks in storage.
+ */
+export const TRANSIENT_PATH_PREFIXES = ['/.server/', '/.skills/'] as const;
+
+/** Whether a path belongs to a transient namespace. See TRANSIENT_PATH_PREFIXES. */
+export function isTransientPath(path: string): boolean {
+  return TRANSIENT_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
 export class VirtualFileSystem {
@@ -114,10 +135,11 @@ export class VirtualFileSystem {
 
   /**
    * Check if a path is transient (managed in-memory, not persisted to adapter).
-   * Only known transient namespaces: /.server/ (backend context) and /.skills/ (skills)
+   * Delegates to the module-level predicate so callers outside this class — the archive
+   * importer — screen paths against exactly the same list.
    */
   private isTransientPath(path: string): boolean {
-    return path.startsWith('/.server/') || path.startsWith('/.skills/');
+    return isTransientPath(path);
   }
 
   // --- Generated files (bundle.js, bundle.css) ---
@@ -280,12 +302,12 @@ export class VirtualFileSystem {
         );
       }
 
-      // Mount database schema if present in localStorage
-      if (typeof window !== 'undefined') {
-        const dbSchema = localStorage.getItem(`osw-db-schema-${projectId}`);
-        if (dbSchema) {
-          this.mountTransientFile('/.server/db/schema.sql', dbSchema, true);
-        }
+      // Mount database schema if the project has one. Read through getProjectSchema rather than
+      // from the record directly so a project still holding it in localStorage migrates on mount.
+      const { getProjectSchema } = await import('./project-schema');
+      const dbSchema = await getProjectSchema(projectId, this);
+      if (dbSchema) {
+        this.mountTransientFile('/.server/db/schema.sql', dbSchema, true);
       }
 
       // Ensure all known server context directories are visible (even if empty)
@@ -350,11 +372,11 @@ export class VirtualFileSystem {
         try {
           // Use workspace-scoped URL if in server mode with a workspace cookie
           const isServerMode = process.env.NEXT_PUBLIC_SERVER_MODE === 'true';
-          const wsCookie = isServerMode && typeof document !== 'undefined' && document.cookie.match(/osw_workspace=([^;]+)/);
-          const ctxUrl = wsCookie
-            ? `/api/w/${wsCookie[1]}/admin/deployments/${deploymentId}/server-context`
+          const workspaceId = isServerMode ? readWorkspaceCookie() : undefined;
+          const ctxUrl = workspaceId
+            ? `/api/w/${workspaceId}/admin/deployments/${deploymentId}/server-context`
             : `/api/admin/deployments/${deploymentId}/server-context`;
-          const response = await fetch(ctxUrl);
+          const response = await apiFetch(ctxUrl);
           if (response.ok) {
             const data = await response.json();
             const schemaFile = data.files?.find((f: { path: string }) => f.path === '/.server/db/schema.sql');
@@ -795,9 +817,8 @@ export class VirtualFileSystem {
    * In Server Mode, users must manually sync (push) backend features before publishing.
    * The publish pipeline reads from core SQLite, not IndexedDB.
    */
-  private triggerServerFeatureSync(_projectId: string): void {
-    // No-op — automatic sync not yet implemented.
-    // Users must manually push backend features via the sync panel before publishing.
+  private triggerServerFeatureSync(projectId: string): void {
+    void this.noteContentEdit(projectId);
   }
 
   /**
@@ -890,8 +911,15 @@ export class VirtualFileSystem {
   /**
    * Trigger auto-sync in background (debounced)
    * Only runs in Server Mode and in browser environment
+   *
+   * Call this after any write that changes something the server stores — file contents, the
+   * project name, its settings, its thumbnail. A bare updateProject() does not sync, so a change
+   * made without this leaves the project reading as "Local newer" indefinitely.
+   *
+   * Not for local-only bookkeeping (checkpoint ids, sync stamps); those use
+   * updateProject(project, { preserveUpdatedAt: true }) and need no push.
    */
-  private triggerAutoSync(projectId: string) {
+  scheduleAutoSync(projectId: string) {
     // Only sync in browser and Server Mode
     if (typeof window === 'undefined' || process.env.NEXT_PUBLIC_SERVER_MODE !== 'true') {
       return;
@@ -907,7 +935,7 @@ export class VirtualFileSystem {
     const timeout = setTimeout(async () => {
       try {
         const { autoSyncProject } = await import('./auto-sync');
-        await autoSyncProject(projectId);
+        await autoSyncProject(projectId, false);
       } catch (error) {
         logger.error(`[VFS] Auto-sync failed for project ${projectId}:`, error);
       } finally {
@@ -929,7 +957,7 @@ export class VirtualFileSystem {
       this.syncTimeouts.delete(projectId);
       try {
         const { autoSyncProject } = await import('./auto-sync');
-        await autoSyncProject(projectId);
+        await autoSyncProject(projectId, false);
       } catch (error) {
         logger.error(`[VFS] Flush sync failed for project ${projectId}:`, error);
       }
@@ -999,7 +1027,7 @@ export class VirtualFileSystem {
       await this.adapter.createFile(file);
 
       await this.updateFileTree(projectId, path, 'create', options?.silent === true);
-      saveManager.markDirty(projectId);
+      await this.noteContentEdit(projectId);
 
       return file;
     } catch (error) {
@@ -1104,7 +1132,7 @@ export class VirtualFileSystem {
       file.updatedAt = new Date();
 
       await this.adapter.updateFile(file);
-      saveManager.markDirty(projectId);
+      await this.noteContentEdit(projectId);
 
       if (!options?.silent && typeof window !== 'undefined') {
         const detail = { projectId, path };
@@ -1124,7 +1152,7 @@ export class VirtualFileSystem {
     try {
       await this.adapter.deleteFile(projectId, path);
       await this.updateFileTree(projectId, path, 'delete', options?.silent === true);
-      saveManager.markDirty(projectId);
+      await this.noteContentEdit(projectId);
     } catch (error) {
       throw error;
     }
@@ -1138,9 +1166,16 @@ export class VirtualFileSystem {
     return await this.createFile(projectId, newPath, file.content as string);
   }
 
-  async createDirectory(projectId: string, path: string): Promise<void> {
+  /**
+   * `silent` suppresses the `filesChanged` event, mirroring createFile/updateFile. A caller
+   * writing many paths in one batch dispatches one event of its own at the end instead of one per
+   * directory — without it, a bulk write that creates directories triggers a preview recompile per
+   * directory mid-batch. Absent or false keeps the per-call event, so existing callers are
+   * unaffected.
+   */
+  async createDirectory(projectId: string, path: string, options?: { silent?: boolean }): Promise<void> {
     this.ensureInitialized();
-    
+
     const existing = await this.adapter.getTreeNode(projectId, path);
     if (existing) {
       return;
@@ -1158,9 +1193,9 @@ export class VirtualFileSystem {
     };
 
       await this.adapter.createTreeNode(node);
-      saveManager.markDirty(projectId);
-      
-      if (typeof window !== 'undefined') {
+      await this.noteContentEdit(projectId);
+
+      if (options?.silent !== true && typeof window !== 'undefined') {
         window.dispatchEvent(new Event('filesChanged'));
       }
   }
@@ -1295,7 +1330,7 @@ export class VirtualFileSystem {
     }
 
     await this.adapter.deleteTreeNode(projectId, path);
-    saveManager.markDirty(projectId);
+    await this.noteContentEdit(projectId);
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('filesChanged'));
@@ -1319,7 +1354,7 @@ export class VirtualFileSystem {
         children: oldNode.children
       };
       await this.adapter.createTreeNode(newNode);
-      saveManager.markDirty(projectId);
+      await this.noteContentEdit(projectId);
     }
     
     const oldDirPath = oldPath.endsWith('/') ? oldPath : oldPath + '/';
@@ -1444,14 +1479,49 @@ export class VirtualFileSystem {
     return project;
   }
 
+  /**
+   * A user or agent content edit. Marks the project dirty and stamps `updatedAt` so sync can
+   * see a local change. Pull and Discard suppress dirty, and those writes must not stamp —
+   * otherwise a restore looks like a new draft and a pull looks like this tab edited.
+   */
+  private async noteContentEdit(projectId: string): Promise<void> {
+    saveManager.markDirty(projectId);
+    if (saveManager.isDirtySuppressed(projectId)) return;
+    const project = await this.getProject(projectId);
+    await this.updateProject(project);
+  }
+
+  /**
+   * Write a project.
+   *
+   * `preserveUpdatedAt` marks a write as bookkeeping rather than a content edit, and that same
+   * distinction decides who owns the sync stamps. A content edit keeps whatever
+   * `lastSyncedAt`, `serverUpdatedAt` and `syncStatus` the stored row already has, because the
+   * caller cannot know them: they describe this client's relationship with the server and are set
+   * by the sync layer alone. A caller holding a `Project` across a sync has stamps from whenever
+   * it loaded, and replaying those makes the server's row look newer than anything this client
+   * has seen — which the next push reports as a conflict with another device.
+   */
   async updateProject(project: Project, options?: { preserveUpdatedAt?: boolean }): Promise<void> {
     this.ensureInitialized();
 
-    // Only update timestamp if not preserving (for sync metadata updates)
-    if (!options?.preserveUpdatedAt) {
-      project.updatedAt = new Date();
+    if (options?.preserveUpdatedAt) {
+      await this.adapter.updateProject(project);
+      return;
+    }
+
+    project.updatedAt = new Date();
+    const stored = await this.getProject(project.id);
+    if (stored) {
+      project.lastSyncedAt = stored.lastSyncedAt;
+      project.serverUpdatedAt = stored.serverUpdatedAt;
+      project.syncStatus = stored.syncStatus;
+      project.revision = stored.revision;
     }
     await this.adapter.updateProject(project);
+    if (this.adapter.bumpRevision) {
+      this.adapter.bumpRevision(project.id, stored?.revision ?? project.revision ?? 0);
+    }
   }
 
   async updateProjectCost(
@@ -1589,16 +1659,95 @@ export class VirtualFileSystem {
     await this.updateProject(project);
   }
 
+  /**
+   * Count a server-run task's cost in this browser's record of the project. The server reports the
+   * task's running total, and a reconnect replays events it already sent, so the task keeps one
+   * `sessionHistory` entry holding what has been counted and only the difference is added. The
+   * task's token total marks progress too, since a free model's calls all cost nothing.
+   * Returns the project's new total.
+   */
+  async recordServerTaskCost(
+    projectId: string,
+    usage: {
+      taskId: string;
+      taskCost: number;
+      taskTokens?: number;
+      provider: string;
+      tokenUsage?: { input: number; output: number };
+    }
+  ): Promise<number> {
+    this.ensureInitialized();
+
+    const project = await this.getProject(projectId);
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+
+    const tracking = project.costTracking ?? { totalCost: 0, providerBreakdown: {} };
+    tracking.providerBreakdown ??= {};
+    tracking.sessionHistory ??= [];
+    project.costTracking = tracking;
+
+    let entry = tracking.sessionHistory.find(e => e.sessionId === usage.taskId);
+    const delta = Math.max(0, usage.taskCost - (entry?.cost ?? 0));
+    const moreTokens = (usage.taskTokens ?? 0) > (entry?.taskTokens ?? 0);
+    if (delta === 0 && !moreTokens) return tracking.totalCost;
+
+    if (!entry) {
+      entry = { sessionId: usage.taskId, cost: 0, provider: usage.provider, timestamp: new Date(), tokenUsage: { input: 0, output: 0 } };
+      tracking.sessionHistory.push(entry);
+      if (tracking.sessionHistory.length > 100) {
+        tracking.sessionHistory = tracking.sessionHistory.slice(-100);
+      }
+    }
+    entry.cost = Math.max(entry.cost, usage.taskCost);
+    if (usage.taskTokens !== undefined) entry.taskTokens = Math.max(entry.taskTokens ?? 0, usage.taskTokens);
+    entry.timestamp = new Date();
+
+    tracking.totalCost += delta;
+    const providerStats = tracking.providerBreakdown[usage.provider] ??= {
+      totalCost: 0,
+      tokenUsage: { input: 0, output: 0 },
+      requestCount: 0,
+      lastUpdated: new Date()
+    };
+    providerStats.totalCost += delta;
+    providerStats.requestCount += 1;
+    providerStats.lastUpdated = new Date();
+    if (usage.tokenUsage) {
+      providerStats.tokenUsage.input += usage.tokenUsage.input;
+      providerStats.tokenUsage.output += usage.tokenUsage.output;
+      entry.tokenUsage = {
+        input: (entry.tokenUsage?.input ?? 0) + usage.tokenUsage.input,
+        output: (entry.tokenUsage?.output ?? 0) + usage.tokenUsage.output,
+      };
+    }
+
+    // Spend is not an edit: a newer `updatedAt` would read as unsynced local changes.
+    await this.updateProject(project, { preserveUpdatedAt: true });
+    return tracking.totalCost;
+  }
+
   async deleteProject(id: string): Promise<void> {
     this.ensureInitialized();
     
     await this.adapter.deleteProject(id);
   }
 
-  async listProjects(): Promise<Project[]> {
+  /**
+   * Every project, except the throwaway ones a template preview creates.
+   *
+   * Filtered here rather than at each call site because there are a dozen of those, they include
+   * auto-sync, and none of them ever wants a scratch project: leaving the filter to callers meant
+   * a preview showed up in Recent Projects and would have been pushed to a server in Server Mode.
+   * Only the sweep that deletes them asks to see them.
+   */
+  async listProjects(options?: { includeTemplatePreviews?: boolean }): Promise<Project[]> {
     this.ensureInitialized();
 
-    return await this.adapter.listProjects();
+    const projects = await this.adapter.listProjects();
+    if (options?.includeTemplatePreviews) return projects;
+    return projects.filter((project) => !isTemplatePreviewProject(project.id));
   }
 
   async listFiles(projectId: string): Promise<VirtualFile[]> {
@@ -1831,7 +1980,7 @@ export class VirtualFileSystem {
 
     try {
       const project = await this.getProject(projectId);
-      const runtime = project?.settings?.runtime || 'handlebars';
+      const runtime = resolveRuntime(project?.settings);
       const runtimeConfig = getRuntimeConfig(runtime);
 
       // For terminal-mode runtimes (Python, Lua), package raw source files
@@ -1987,8 +2136,11 @@ export class VirtualFileSystem {
 
     // Carry over project settings (runtime, default template, etc.) so the copy
     // isn't silently reset to the legacy 'handlebars' default.
-    if (originalProject.settings && Object.keys(originalProject.settings).length > 0) {
-      newProject.settings = { ...originalProject.settings };
+    // Normalized before the spread: spreading settings that are a JSON string copies its
+    // *characters* into keys "0", "1", "2" and carries none of the real fields over.
+    const carried = normalizeProjectSettings(originalProject.settings);
+    if (Object.keys(carried).length > 0) {
+      newProject.settings = carried;
       await this.updateProject(newProject);
     }
 
@@ -2001,6 +2153,98 @@ export class VirtualFileSystem {
     return newProject;
   }
 
+  /**
+   * Keep both: copy this project's local files, settings, and IndexedDB backend
+   * records to a new local-only id so a subsequent file-pull can adopt the server
+   * tree into the original. File pull does not drop backend rows on the original;
+   * the copy gets its own rows (scheduled functions remapped to copied edge ids).
+   * Does not clone deployments.
+   */
+  async forkLocalDraft(projectId: string): Promise<Project> {
+    this.ensureInitialized();
+    const adapter = this.adapter;
+    const originalProject = await this.getProject(projectId);
+    const files = await this.adapter.listFiles(projectId);
+    const treeNodes = await this.adapter.getAllTreeNodes(projectId);
+    const newName = `${originalProject.name} (local draft)`.slice(0, 50);
+    const newProject = await this.createProject(newName, originalProject.description);
+
+    try {
+      const carried = normalizeProjectSettings(originalProject.settings);
+      if (Object.keys(carried).length > 0) {
+        newProject.settings = carried;
+        await this.updateProject(newProject);
+      }
+
+      await saveManager.runWithSuppressedDirty(newProject.id, async () => {
+        const dirs = treeNodes
+          .filter((n) => n.type === 'directory' && n.path && n.path !== '/')
+          .sort((a, b) => a.path.length - b.path.length);
+        for (const dir of dirs) {
+          await this.createDirectory(newProject.id, dir.path, { silent: true });
+        }
+        for (const file of files) {
+          await this.createFile(newProject.id, file.path, file.content);
+        }
+      });
+
+      const now = new Date();
+      const edgeIdMap = new Map<string, string>();
+      if (adapter.listEdgeFunctions && adapter.createEdgeFunction) {
+        for (const fn of await adapter.listEdgeFunctions(projectId)) {
+          const id = uuidv4();
+          edgeIdMap.set(fn.id, id);
+          await adapter.createEdgeFunction({ ...fn, id, projectId: newProject.id, createdAt: now, updatedAt: now });
+        }
+      }
+      if (adapter.listServerFunctions && adapter.createServerFunction) {
+        for (const fn of await adapter.listServerFunctions(projectId)) {
+          await adapter.createServerFunction({
+            ...fn,
+            id: uuidv4(),
+            projectId: newProject.id,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+      if (adapter.listSecrets && adapter.createSecret) {
+        for (const secret of await adapter.listSecrets(projectId)) {
+          await adapter.createSecret({
+            ...secret,
+            id: uuidv4(),
+            projectId: newProject.id,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+      if (adapter.listScheduledFunctions && adapter.createScheduledFunction) {
+        for (const fn of await adapter.listScheduledFunctions(projectId)) {
+          const functionId = edgeIdMap.get(fn.functionId) ?? fn.functionId;
+          await adapter.createScheduledFunction({
+            ...fn,
+            id: uuidv4(),
+            projectId: newProject.id,
+            functionId,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+    } catch (error) {
+      await this.deleteProject(newProject.id);
+      throw error;
+    }
+
+    return newProject;
+  }
+
+  /** File or backend content edit: dirty + stamp `updatedAt` unless a pull/restore suppressed it. */
+  async noteProjectEdit(projectId: string): Promise<void> {
+    await this.noteContentEdit(projectId);
+  }
+
   async importProject(data: { project: Project; files: ExportedFile[] }): Promise<Project> {
     this.ensureInitialized();
 
@@ -2008,8 +2252,11 @@ export class VirtualFileSystem {
 
     // Preserve project settings (runtime, default template, etc.) from the export
     // so the imported project isn't reset to the legacy 'handlebars' default.
-    if (data.project.settings && Object.keys(data.project.settings).length > 0) {
-      newProject.settings = { ...data.project.settings };
+    // Same as the copy path: an archive's settings arrive as parsed JSON, so the string case is
+    // reachable here too.
+    const imported = normalizeProjectSettings(data.project.settings);
+    if (Object.keys(imported).length > 0) {
+      newProject.settings = imported;
       await this.updateProject(newProject);
     }
 
@@ -2044,7 +2291,9 @@ export class VirtualFileSystem {
     let parentNode = await this.adapter.getTreeNode(projectId, parentPath);
     
     if (!parentNode && operation === 'create') {
-      await this.createDirectory(projectId, parentPath);
+      // Carries `silent` through: a silent write that had to create its parent would otherwise
+      // dispatch the very event the caller asked it not to.
+      await this.createDirectory(projectId, parentPath, { silent });
       parentNode = await this.adapter.getTreeNode(projectId, parentPath);
     }
     

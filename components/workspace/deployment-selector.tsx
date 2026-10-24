@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { Deployment } from '@/lib/vfs/types';
+import { useTranslations } from 'next-intl';
 import { Server, Loader2 } from 'lucide-react';
 import {
   Select,
@@ -11,6 +12,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { apiFetch } from '@/lib/api/backend-status';
 
 interface DeploymentSelectorProps {
   projectId: string;
@@ -27,10 +29,10 @@ export function DeploymentSelector({
   className,
   workspaceId,
 }: DeploymentSelectorProps) {
+  const t = useTranslations('deployments');
   const apiBase = workspaceId ? `/api/w/${workspaceId}` : '/api';
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
 
   // Fetch deployments for this project
   useEffect(() => {
@@ -43,11 +45,10 @@ export function DeploymentSelector({
 
       try {
         setLoading(true);
-        setError(null);
 
-        const response = await fetch(`${apiBase}/projects/${projectId}/deployments`);
+        const response = await apiFetch(`${apiBase}/projects/${projectId}/deployments`);
         if (!response.ok) {
-          throw new Error('Failed to fetch deployments');
+          throw new Error('Failed to fetch deployments'); // i18n-ignore: caught below, never shown
         }
 
         const data = await response.json();
@@ -86,16 +87,7 @@ export function DeploymentSelector({
     return (
       <div className={cn('flex items-center gap-2 text-sm text-muted-foreground', className)}>
         <Loader2 className="h-4 w-4 animate-spin" />
-        <span>Loading deployments...</span>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div className={cn('flex items-center gap-2 text-sm text-destructive', className)}>
-        <Server className="h-4 w-4" />
-        <span>{error}</span>
+        <span>{t('loading')}</span>
       </div>
     );
   }
@@ -114,11 +106,11 @@ export function DeploymentSelector({
         }}
       >
         <SelectTrigger size="sm" className="w-[180px] h-8">
-          <SelectValue placeholder="No deployment" />
+          <SelectValue placeholder={t('none')} />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="none">
-            <span className="text-muted-foreground">No deployment</span>
+            <span className="text-muted-foreground">{t('none')}</span>
           </SelectItem>
           {databaseEnabledDeployments.map((deployment) => (
             <SelectItem key={deployment.id} value={deployment.id}>

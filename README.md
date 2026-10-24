@@ -8,11 +8,11 @@
 [![GitHub Stars](https://img.shields.io/github/stars/o-stahl/osw-studio?style=social)](https://github.com/o-stahl/osw-studio/stargazers)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Live Demo](https://img.shields.io/badge/Demo-Try%20Now-success)](https://huggingface.co/spaces/otst/osw-studio)
-[![Version](https://img.shields.io/badge/Version-1.89.0-blue)](https://github.com/o-stahl/osw-studio/releases)
+[![Version](https://img.shields.io/badge/Version-1.106.2-blue)](https://github.com/o-stahl/osw-studio/releases)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/o-stahl/osw-studio/pulls)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/mAJ8Ss4u)
+[![Discussions](https://img.shields.io/github/discussions/o-stahl/osw-studio)](https://github.com/o-stahl/osw-studio/discussions)
 
-[Try it Now](https://huggingface.co/spaces/otst/osw-studio) · [Documentation](docs/README.md) · [Discord](https://discord.gg/mAJ8Ss4u) · [GitHub](https://github.com/o-stahl/osw-studio)
+[Try it Now](https://huggingface.co/spaces/otst/osw-studio) · [Documentation](docs/README.md) · [Discussions](https://github.com/o-stahl/osw-studio/discussions) · [GitHub](https://github.com/o-stahl/osw-studio)
 
 ---
 
@@ -34,7 +34,7 @@ Static sites have always been fast, cheap to host, and secure. The tradeoff was 
 - **Multiple runtimes** - Static (HTML/CSS/JS), Handlebars (templated websites), React, Preact, Svelte, Vue, Python, Lua
 - **Sandboxed agent** - AI operates in a virtual file system with automatic checkpoints - explore freely, rollback anytime
 - **Dual AI modes** - Chat (exploration, planning) + Code (full implementation)
-- **Multi-provider AI** - OpenRouter (200+ models), OpenAI, Anthropic, Google Gemini, Groq, HuggingFace, MiniMax, Zhipu AI, SambaNova, Ollama, LM Studio, llama.cpp, mesh-llm
+- **Multi-provider AI** - OpenRouter (200+ models), OpenAI, Anthropic, Google Gemini, Groq, HuggingFace, DeepSeek, MiniMax, Zhipu AI, SambaNova, Ollama, LM Studio, llama.cpp, mesh-llm
 - **Full IDE** - Monaco editor, live preview, file explorer, multi-tab support
 - **Templates & Skills** - Reusable project templates (with bundled backend infrastructure) and AI workflow guides
 - **Export anywhere** - Download as ZIP, deploy to Vercel/Netlify/GitHub Pages
@@ -43,6 +43,15 @@ Static sites have always been fast, cheap to host, and secure. The tradeoff was 
 **Perfect for:** Business websites, landing pages, portfolios, documentation sites, blogs, React apps, interactive tools
 
 **Two modes:** Browser Mode (build and export as ZIP) or [Server Mode](#server-mode-optional) (self-hosted platform with workspaces, databases, APIs, and publishing)
+
+## Help and contact
+
+- **Questions, ideas and things you've built:** [GitHub Discussions](https://github.com/o-stahl/osw-studio/discussions)
+- **Bugs and feature requests:** [GitHub Issues](https://github.com/o-stahl/osw-studio/issues)
+- **Security problems:** please report privately, see [SECURITY.md](SECURITY.md)
+- **Anything private:** hello@oswstudio.com
+
+OSW Studio is maintained by one person, so replies may take a while.
 
 ## 🚀 Quick Start
 
@@ -81,7 +90,7 @@ npm run dev
 - **Dual Modes**:
   - 💬 **Chat Mode** - Exploration, planning, Q&A
   - 🔧 **Code Mode** - Full implementation with file operations
-- **13 LLM Providers** - OpenRouter, OpenAI, Anthropic Claude, Google Gemini, Groq, HuggingFace, MiniMax, Zhipu AI, SambaNova, Ollama, LM Studio, llama.cpp, mesh-llm
+- **16 LLM Providers** - OpenRouter, OpenAI, ChatGPT subscription, Anthropic Claude, Google Gemini, Groq, HuggingFace, DeepSeek, MiniMax, Zhipu AI, SambaNova, Opencode Go, Ollama, LM Studio, llama.cpp, mesh-llm
 - **200+ Models** - From tiny 4B tool models to SOTA frontier models
 - **Smart Agent** - Uses shell commands for all file operations, with explicit build verification and status evaluation
 - **Skills System** - Teach AI your workflow preferences with Anthropic-style skills
@@ -159,7 +168,8 @@ The agent runs entirely in your browser, operating on a virtual file system (Ind
 - [Anthropic](https://console.anthropic.com) - Claude 3/4 series
 - [Google](https://aistudio.google.com) - Gemini models
 - [Groq](https://console.groq.com) - Fast inference
-- [HuggingFace](https://huggingface.co) - Free tier ($0.10/month), 120+ models
+- [HuggingFace](https://huggingface.co) - 120+ models, billed to your HuggingFace credits
+- [DeepSeek](https://platform.deepseek.com) - DeepSeek models
 - [MiniMax](https://platform.minimaxi.com) - MiniMax models
 - [Zhipu AI](https://open.bigmodel.cn) - GLM series
 - [SambaNova](https://sambanova.ai) - High-performance models
@@ -187,7 +197,7 @@ OSW Studio runs client-side by default (Browser Mode). For advanced use cases, e
 - ✅ **Workspaces** - Isolated environments with own projects, deployments, and quotas
 - ✅ **Multi-user** - User accounts with shared workspace access and admin management
 - ✅ SQLite persistence (no external database setup)
-- ✅ Static site publishing to `/deployments/{deploymentId}/`
+- ✅ Static site publishing at `/deployments/{id}/`, or on a subdomain, custom domain or separate sites address when configured
 - ✅ Edge Functions - JavaScript API endpoints with database access
 - ✅ Scheduled Functions - Run edge functions on cron schedules
 - ✅ Per-deployment SQLite databases (WAL mode) with SQL editor
@@ -265,10 +275,9 @@ NEXT_PUBLIC_DEBUG_TOOL_STREAM=0
 
 ## Privacy
 
-- **API keys** - Stored in browser `localStorage` (never sent to OSW Studio servers)
-- **Network calls** - Direct to AI providers or via optional proxy endpoints
+- **API keys** - Stored in the browser's `localStorage`. Each model request goes to your provider through the server the studio is loaded from (`/api/generate`), which passes the key on without saving it
 - **Data storage** - Projects stay in IndexedDB (browser mode) or SQLite (server mode)
-- **Complete privacy** - Use Ollama/LM Studio for 100% local operation
+- **Local models** - Run OSW Studio on your own machine with Ollama, LM Studio or llama.cpp, and model requests stay on it
 - **Anonymous telemetry** - Lightweight usage analytics (page views, provider/model selection, task success rates) help improve OSW Studio. No prompts, code, file names, or API keys are ever collected. A random anonymous ID in localStorage counts unique visitors — no cookies, no fingerprinting. Opt out anytime in Settings, or disable entirely with `NEXT_PUBLIC_TELEMETRY_ENABLED=false`
 
 **Note:** Remote LLM providers (OpenAI, Anthropic, etc.) will receive your code during generation. For complete privacy, use local models.
@@ -288,7 +297,7 @@ OSW Studio is a **solo-maintained, community-driven** project. Contributions wel
 - 🔀 [Submit pull requests](https://github.com/o-stahl/osw-studio/pulls)
 - 📣 Share what you've built (open an issue or discussion!)
 
-**Built something cool?** I'd love to see it! Share your creations in GitHub Discussions or open an issue with screenshots.
+**Built something cool?** I'd love to see it! Share your creations in [GitHub Discussions](https://github.com/o-stahl/osw-studio/discussions) or open an issue with screenshots.
 
 ## License
 

@@ -1,11 +1,14 @@
 'use client';
 
 import React, { useState, useCallback, useEffect, useRef } from 'react';
+import { useTranslations } from 'next-intl';
 import { Button } from '@/components/ui/button';
 import { Play, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { SchemaViewer } from '@/components/database-manager/schema-viewer';
 import { SqlEditor } from '@/components/database-manager/sql-editor';
+import { getProjectSchema, setProjectSchema } from '@/lib/vfs/project-schema';
+import { apiFetch } from '@/lib/api/backend-status';
 
 interface SchemaEditorProps {
   projectId: string;
@@ -14,47 +17,10 @@ interface SchemaEditorProps {
   workspaceId?: string;
 }
 
-// Keep these exports — used by vfs/index.ts for transient file generation
-export function getProjectSchema(projectId: string): string {
-  if (typeof window === 'undefined') return '';
-  return localStorage.getItem(`osw-db-schema-${projectId}`) || '';
-}
-
-export function setProjectSchema(projectId: string, schema: string): void {
-  if (typeof window === 'undefined') return;
-  if (schema) {
-    localStorage.setItem(`osw-db-schema-${projectId}`, schema);
-  } else {
-    localStorage.removeItem(`osw-db-schema-${projectId}`);
-  }
-}
-
-/**
- * Save schema to localStorage and apply DDL to the project database (Server Mode only).
- * Used by project-manager and template-manager during project creation.
- */
-export async function applyProjectDatabaseSchema(projectId: string, ddl: string, workspaceId?: string): Promise<void> {
-  setProjectSchema(projectId, ddl);
-  if (process.env.NEXT_PUBLIC_SERVER_MODE === 'true') {
-    try {
-      const apiBase = workspaceId ? `/api/w/${workspaceId}` : '/api';
-      const res = await fetch(`${apiBase}/projects/${projectId}/database/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: ddl }),
-      });
-      if (!res.ok) {
-        console.warn('[Schema] DDL apply failed — will auto-heal on Schema tab open');
-      }
-    } catch {
-      // Non-fatal — auto-apply on Schema tab open will recover
-    }
-  }
-}
-
 type SubTab = 'tables' | 'sql' | 'ddl';
 
 export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }: SchemaEditorProps) {
+  const t = useTranslations('backend');
   const apiBase = workspaceId ? `/api/w/${workspaceId}` : '/api';
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('tables');
   const [ddl, setDdl] = useState('');
@@ -73,13 +39,13 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
     // Only auto-apply once per projectId
     if (autoAppliedRef.current === projectId) return;
 
-    const storedSchema = getProjectSchema(projectId);
-    if (!storedSchema) return;
-
     const tryAutoApply = async () => {
       try {
+        const storedSchema = await getProjectSchema(projectId);
+        if (!storedSchema) return;
+
         // Check if database already has tables
-        const schemaRes = await fetch(schemaEndpoint);
+        const schemaRes = await apiFetch(schemaEndpoint);
         if (!schemaRes.ok) return;
         const schemaData = await schemaRes.json();
         if (schemaData.tables && schemaData.tables.length > 0) {
@@ -87,8 +53,8 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
           return; // Already has tables, nothing to do
         }
 
-        // Database is empty but localStorage has DDL — apply it
-        const res = await fetch(queryEndpoint, {
+        // Database is empty but the project has DDL — apply it
+        const res = await apiFetch(queryEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sql: storedSchema }),
@@ -111,7 +77,7 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
 
     setApplying(true);
     try {
-      const res = await fetch(queryEndpoint, {
+      const res = await apiFetch(queryEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql: ddl.trim() }),
@@ -119,27 +85,27 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
 
       const data = await res.json();
       if (!res.ok) {
-        toast.error(data.error || 'Failed to apply DDL');
+        toast.error(data.error || t('applyDdlFailed'));
         return;
       }
 
-      toast.success('DDL applied successfully');
+      toast.success(t('ddlApplied'));
 
-      // Update localStorage schema (append DDL) so AI server context stays in sync
-      const existing = getProjectSchema(projectId);
+      // Append to the project's stored schema so the AI server context stays in sync
+      const existing = await getProjectSchema(projectId);
       const updated = existing ? `${existing}\n\n${ddl.trim()}` : ddl.trim();
-      setProjectSchema(projectId, updated);
+      await setProjectSchema(projectId, updated);
       onSchemaChange?.(updated);
 
       // Refresh SchemaViewer
       setSchemaKey(prev => prev + 1);
       setDdl('');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to apply DDL');
+      toast.error(err instanceof Error ? err.message : t('applyDdlFailed'));
     } finally {
       setApplying(false);
     }
-  }, [ddl, queryEndpoint, projectId, onSchemaChange]);
+  }, [ddl, queryEndpoint, projectId, onSchemaChange, t]);
 
   if (!enabled) {
     return null;
@@ -159,7 +125,7 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
                 : 'text-muted-foreground hover:text-foreground hover:bg-muted'
             }`}
           >
-            {tab === 'tables' ? 'Tables' : tab === 'sql' ? 'SQL' : 'DDL'}
+            {tab === 'tables' ? t('tablesTab') : tab === 'sql' ? 'SQL' : 'DDL'}
           </button>
         ))}
       </div>
@@ -182,9 +148,9 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
           <div className="h-full flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <div>
-                <h4 className="text-sm font-medium">Apply DDL</h4>
+                <h4 className="text-sm font-medium">{t('applyDdl')}</h4>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  CREATE TABLE, ALTER TABLE, and other DDL statements
+                  {t('ddlHint')}
                 </p>
               </div>
               <Button
@@ -198,7 +164,7 @@ export function SchemaEditor({ projectId, enabled, onSchemaChange, workspaceId }
                 ) : (
                   <Play className="h-3 w-3 mr-1" />
                 )}
-                Apply
+                {t('apply')}
               </Button>
             </div>
             <textarea

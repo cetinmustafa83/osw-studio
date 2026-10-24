@@ -7,7 +7,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getWorkspaceContext } from '@/lib/api/workspace-context';
+import { getWorkspaceContext, requireWorkspaceRole } from '@/lib/api/workspace-context';
 import { CustomTemplate } from '@/lib/vfs/types';
 import { logger } from '@/lib/utils';
 
@@ -57,7 +57,18 @@ export async function POST(
     const { adapter } = await getWorkspaceContext(params);
     const { id } = await params;
     const body = await request.json();
-    const { template } = body as { template: CustomTemplate };
+    /**
+     * `appendFiles` adds this request's files to the stored template instead of replacing it.
+     *
+     * A template carries the whole file set of the project it was made from
+     * (`lib/vfs/template-service.ts`), so one too large for a request body has to arrive as a
+     * sequence of them. The first request stores the record and its first slice; the rest append.
+     * Absent it defaults to false, so a caller sending the template in one request is unchanged.
+     */
+    const { template, appendFiles = false } = body as {
+      template: CustomTemplate;
+      appendFiles?: boolean;
+    };
 
     if (!template || template.id !== id) {
       return NextResponse.json(
@@ -70,6 +81,9 @@ export async function POST(
 
     const templateToSave: CustomTemplate = {
       ...template,
+      files: appendFiles && existing
+        ? [...(existing.files ?? []), ...(template.files ?? [])]
+        : template.files,
       updatedAt: new Date(),
     };
 
@@ -104,7 +118,10 @@ export async function DELETE(
   { params }: { params: Promise<{ workspaceId: string; id: string }> }
 ) {
   try {
-    const { adapter } = await getWorkspaceContext(params);
+    // A viewer may learn that something never reached the server (404, or success for a project),
+    // so its local-only copy can still be deleted; deleting what is there needs editor.
+    const context = await getWorkspaceContext(params, 'viewer');
+    const { adapter } = context;
     const { id } = await params;
 
     const existing = await adapter.getCustomTemplate(id);
@@ -116,6 +133,7 @@ export async function DELETE(
       );
     }
 
+    requireWorkspaceRole(context, 'editor');
     await adapter.deleteCustomTemplate(id);
 
     return NextResponse.json({

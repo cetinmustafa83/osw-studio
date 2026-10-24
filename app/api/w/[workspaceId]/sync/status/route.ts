@@ -12,41 +12,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getWorkspaceContext } from '@/lib/api/workspace-context';
 import { getWorkspaceById } from '@/lib/auth/system-database';
 import { logger } from '@/lib/utils';
-import fs from 'fs';
-import path from 'path';
-
-function getDirSize(dir: string): number {
-  let total = 0;
-  try {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      total += entry.isDirectory() ? getDirSize(p) : fs.statSync(p).size;
-    }
-  } catch {}
-  return total;
-}
-
-const storageSizeCache = new Map<string, { mb: number; ts: number }>();
-const STORAGE_CACHE_TTL = 60_000;
-
-function getCachedStorageMb(workspaceId: string, deploymentIds: string[]): number {
-  const cached = storageSizeCache.get(workspaceId);
-  if (cached && Date.now() - cached.ts < STORAGE_CACHE_TTL) {
-    return cached.mb;
-  }
-  let totalBytes = 0;
-  try {
-    const dataDir = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-    const wsDir = path.join(dataDir, 'workspaces', workspaceId);
-    totalBytes = getDirSize(wsDir);
-    for (const depId of deploymentIds) {
-      totalBytes += getDirSize(path.join(process.cwd(), 'public', 'deployments', depId));
-    }
-  } catch {}
-  const mb = Math.round(totalBytes / (1024 * 1024) * 10) / 10;
-  storageSizeCache.set(workspaceId, { mb, ts: Date.now() });
-  return mb;
-}
+import { workspaceStorageMb } from '@/lib/api/storage-quota';
 
 export async function GET(
   _request: NextRequest,
@@ -83,7 +49,7 @@ export async function GET(
       const deploymentIds = adapter.listDeployments
         ? (await adapter.listDeployments()).map(d => d.id)
         : [];
-      const storageMb = getCachedStorageMb(workspaceId, deploymentIds);
+      const storageMb = workspaceStorageMb(workspaceId, () => deploymentIds);
       quota = {
         projects: { used: projects.length, max: workspace.max_projects },
         deployments: { used: deploymentCount, max: workspace.max_deployments },

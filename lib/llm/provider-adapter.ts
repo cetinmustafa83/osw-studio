@@ -1,6 +1,6 @@
 // lib/llm/provider-adapter.ts
 // Implements the ProviderAdapter interface: call(), getModel(), getProvider(), supportsTools().
-// Stateless regarding pause/resume — throws PausableApiError for the caller to handle.
+// Throws ProviderApiError for the caller to handle; it keeps no state between calls.
 
 import type { ProviderAdapter, ProviderCallParams, ParsedResponse, ProgressReporter } from './core/types';
 import type { ProviderModel } from './providers/types';
@@ -8,18 +8,21 @@ import { parseStreamingResponse, type StreamResponse } from './streaming-parser'
 import { CostCalculator } from './cost-calculator';
 import { registerOpenRouterPricingFromApi, registerPricingFromProviderModels } from './pricing-cache';
 import { fetchAvailableModels } from './models-api';
+import { ensureModelsDevPricing } from './models-dev';
 import { apiFetch } from '@/lib/api/backend-status';
 import { requestSnapshotStore } from './request-snapshot';
 import { logger } from '@/lib/utils';
+import { configManager } from '@/lib/config/storage';
+import { classifyProviderError, type ApiErrorBody, type ApiErrorCode } from './provider-errors';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------------------------------------------------------------------------
-// PausableApiError — typed error thrown on non-transient API failures.
-// The caller (AgentLoop) catches this and invokes onPausableError for UI flow.
+// ProviderApiError — typed error thrown on non-transient API failures.
+// The caller (AgentLoop) catches this and invokes onProviderError, which decides whether to stop.
 // ---------------------------------------------------------------------------
 
-export class PausableApiError extends Error {
+export class ProviderApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
@@ -27,23 +30,48 @@ export class PausableApiError extends Error {
     public readonly errorCategory: string,
     public readonly provider: string,
     public readonly model: string,
+    /** Timing the provider gave with the error: how long to wait, or when an allowance renews. */
+    public readonly timing: { retryAfterMs?: number; resetAt?: number } = {},
   ) {
     super(message);
-    this.name = 'PausableApiError';
+    this.name = 'ProviderApiError';
   }
 }
+
+/**
+ * Codes `/api/generate` attaches that are categories in their own right. The keyword fallback in
+ * `classifyError` only runs for an error without one (a custom endpoint relayed verbatim).
+ */
+const CODE_CATEGORIES: Record<ApiErrorCode, string> = {
+  rate_limited: 'rate_limited',
+  model_busy: 'model_busy',
+  daily_limit: 'daily_limit',
+  credit_exhausted: 'credit_exhausted',
+  auth: 'auth_expired',
+  blocked: 'blocked',
+  model_refused: 'model_refused',
+  model_unavailable: 'model_not_found',
+  overloaded: 'server_error',
+  tool_unsupported: 'tool_not_supported',
+  context_too_long: 'context_too_long',
+};
+
+/** A wait does not help these: the allowance is spent until it renews or is topped up. */
+const NO_RETRY_CODES = new Set<ApiErrorCode>(['daily_limit', 'credit_exhausted', 'model_busy']);
 
 // ---------------------------------------------------------------------------
 // Config interface — narrow dependency injection for testability
 // ---------------------------------------------------------------------------
 
 export interface ProviderAdapterConfig {
-  getProviderConfig: () => { provider: string; apiKey: string; model: string; baseUrl?: string };
+  getProviderConfig: () => { provider: string; apiKey: string; model: string; baseUrl?: string; customHeaders?: Record<string, string> };
   getApiUrl: () => string;
   getReasoningEnabled: (model: string) => boolean;
   getDebugStreamEnabled: () => boolean;
   getModelPricing: (provider: string, model: string) => unknown;
   getCachedModels: (provider: string) => { models: { id: string; supportsFunctions?: boolean }[] } | null;
+  /** Context length a local provider is loaded with; undefined for cloud providers. */
+  getLocalContextLength?: () => number | undefined;
   progress: ProgressReporter;
 }
 
@@ -92,6 +120,7 @@ export class OswsProviderAdapter implements ProviderAdapter {
     // Skip reasoning for silent calls (compaction) — saves tokens and avoids streaming noise
     const reasoningEnabled = !silent && this.config.getReasoningEnabled(model);
 
+    const localContextLength = this.config.getLocalContextLength?.();
     const requestBody = {
       messages: params.messages,
       apiKey,
@@ -102,6 +131,8 @@ export class OswsProviderAdapter implements ProviderAdapter {
       ...(modelSupportsTools && params.tools?.length && { tool_choice: 'auto' }),
       ...(reasoningEnabled && { reasoning: { enabled: true } }),
       ...(providerConfig.baseUrl ? { baseUrl: providerConfig.baseUrl } : {}),
+      ...(providerConfig.customHeaders ? { customHeaders: providerConfig.customHeaders } : {}),
+      ...(localContextLength ? { context_length: localContextLength } : {}),
     };
 
     // Debug capture of the exact outgoing history (no-op unless enabled in the
@@ -136,8 +167,10 @@ export class OswsProviderAdapter implements ProviderAdapter {
       const status = response.status;
 
       let errorMessage = `API call failed: ${response.statusText}`;
+      let body: Partial<ApiErrorBody> = {};
       try {
         const errorData = await response.json();
+        body = errorData ?? {};
         if (errorData.error) {
           errorMessage = typeof errorData.error === 'string'
             ? errorData.error
@@ -145,9 +178,22 @@ export class OswsProviderAdapter implements ProviderAdapter {
         }
       } catch { /* ignore parse failures */ }
 
-      const { errorType, errorCategory } = this.classifyError(status, errorMessage);
+      const { errorType, errorCategory } = this.classifyError(status, errorMessage, body.code);
+      const timing = {
+        ...(typeof body.retryAfterMs === 'number' ? { retryAfterMs: body.retryAfterMs } : {}),
+        ...(typeof body.resetAt === 'number' ? { resetAt: body.resetAt } : {}),
+      };
 
-      throw new PausableApiError(errorMessage, status, errorType, errorCategory, provider, model);
+      // HF refused the sign-in. Drop it now so Settings stops showing "Connected", the chat
+      // footer offers sign-in again, and no retry can re-send the same dead token.
+      if (errorCategory === 'auth_expired' && provider === 'huggingface' && typeof window !== 'undefined'
+          && configManager.getHFAuth()) {
+        configManager.clearHFAuth();
+        window.dispatchEvent(new CustomEvent('apiKeyUpdated', { detail: { provider: 'huggingface', hasKey: false } }));
+        errorMessage = 'Your HuggingFace sign-in has expired. Sign in again to keep going.';
+      }
+
+      throw new ProviderApiError(errorMessage, status, errorType, errorCategory, provider, model, timing);
     }
 
     // Only 'bash' is ever advertised, but derive from the tools we actually sent
@@ -159,11 +205,18 @@ export class OswsProviderAdapter implements ProviderAdapter {
 
     // Midstream error: provider sent error in SSE stream (HTTP 200 but upstream rejected)
     if (result.midstreamError && (!result.toolCalls || result.toolCalls.length === 0) && !result.content) {
-      throw new PausableApiError(
+      const midstreamStatus = typeof result.midstreamError.code === 'number' ? result.midstreamError.code : 0;
+      // A provider error relayed inside the stream still says what happened: a busy free model
+      // arrives this way as often as on the status line.
+      const midstreamCode = midstreamStatus === 429 || midstreamStatus === 403
+        ? classifyProviderError({ status: midstreamStatus, provider, message: result.midstreamError.message, metadata: result.midstreamError.metadata }).code
+        : undefined;
+      const midstreamCategory = midstreamCode ? CODE_CATEGORIES[midstreamCode] : 'midstream_error';
+      throw new ProviderApiError(
         result.midstreamError.message,
-        typeof result.midstreamError.code === 'number' ? result.midstreamError.code : 0,
+        midstreamStatus,
         'midstream',
-        'midstream_error',
+        midstreamCategory,
         provider,
         model,
       );
@@ -203,6 +256,12 @@ export class OswsProviderAdapter implements ProviderAdapter {
         return response;
       }
 
+      // Waiting cannot help a spent allowance, and a busy model is better replaced than waited on.
+      if (response.status === 429) {
+        const code = await response.clone().json().then((b: Partial<ApiErrorBody>) => b?.code).catch(() => undefined);
+        if (code && NO_RETRY_CODES.has(code)) return response;
+      }
+
       const retryAfter = response.headers.get('Retry-After');
       const parsed = retryAfter ? parseInt(retryAfter) : NaN;
       const delay = !isNaN(parsed) ? parsed * 1000 : Math.pow(2, attempt) * 1000;
@@ -212,6 +271,7 @@ export class OswsProviderAdapter implements ProviderAdapter {
       logger.warn(message);
 
       this.config.progress.onEvent('retry', {
+        provider: this.getProvider(),
         attempt: attempt + 1,
         delay,
         status: response.status,
@@ -227,7 +287,9 @@ export class OswsProviderAdapter implements ProviderAdapter {
 
   // ---------------------------------------------------------------------------
   // Private: ensurePricing
-  // Ensures dynamic pricing data is loaded for OpenRouter models.
+  // Ensures dynamic pricing data is loaded for the active provider/model.
+  // OpenRouter uses its own API; all other cloud providers fall back to
+  // models.dev for pricing data.
   // ---------------------------------------------------------------------------
 
   private async ensurePricing(provider: string, model: string): Promise<void> {
@@ -236,34 +298,38 @@ export class OswsProviderAdapter implements ProviderAdapter {
       return;
     }
 
-    if (provider !== 'openrouter') {
+    if (this.config.getModelPricing(provider, model)) {
       this.pricingEnsured.add(key);
       return;
     }
 
-    if (this.config.getModelPricing('openrouter', model)) {
-      this.pricingEnsured.add(key);
-      return;
-    }
+    if (provider === 'openrouter') {
+      const cachedModels = this.config.getCachedModels('openrouter');
+      if (cachedModels?.models?.length) {
+        registerPricingFromProviderModels('openrouter', cachedModels.models as ProviderModel[]);
+        if (this.config.getModelPricing('openrouter', model)) {
+          this.pricingEnsured.add(key);
+          return;
+        }
+      }
 
-    const cachedModels = this.config.getCachedModels('openrouter');
-    if (cachedModels?.models?.length) {
-      registerPricingFromProviderModels('openrouter', cachedModels.models as ProviderModel[]);
-      if (this.config.getModelPricing('openrouter', model)) {
-        this.pricingEnsured.add(key);
-        return;
+      try {
+        const models = await fetchAvailableModels();
+        registerOpenRouterPricingFromApi(models);
+      } catch (error) {
+        logger.warn('[ProviderAdapter] Failed to fetch OpenRouter pricing', error);
       }
     }
 
-    try {
-      const models = await fetchAvailableModels();
-      registerOpenRouterPricingFromApi(models);
-      if (this.config.getModelPricing('openrouter', model)) {
-        this.pricingEnsured.add(key);
+    if (!this.config.getModelPricing(provider, model)) {
+      try {
+        await ensureModelsDevPricing();
+      } catch (error) {
+        logger.warn('[ProviderAdapter] Failed to fetch models.dev pricing', error);
       }
-    } catch (error) {
-      logger.warn('[ProviderAdapter] Failed to fetch pricing metadata', error);
     }
+
+    this.pricingEnsured.add(key);
   }
 
   // ---------------------------------------------------------------------------
@@ -320,17 +386,23 @@ export class OswsProviderAdapter implements ProviderAdapter {
   // Classifies HTTP error status + message into errorType + errorCategory.
   // ---------------------------------------------------------------------------
 
-  private classifyError(status: number, errorMessage: string): { errorType: string; errorCategory: string } {
+  private classifyError(status: number, errorMessage: string, code?: ApiErrorCode): { errorType: string; errorCategory: string } {
     let errorType = 'unknown';
     if (status === 429) errorType = 'rate_limit';
+    // A refused request or a model refusing the app is not a key problem, whatever the status.
+    else if (code === 'blocked' || code === 'model_refused') errorType = 'refused';
     else if (status === 401 || status === 403) errorType = 'auth';
     else if (status >= 500 || status === 529) errorType = 'server';
     else if (status === 400) errorType = 'invalid_request';
 
+    if (code && CODE_CATEGORIES[code]) return { errorType, errorCategory: CODE_CATEGORIES[code] };
+
     const lowerMsg = errorMessage.toLowerCase();
     let errorCategory = 'unknown';
+    // "limit" alone is not evidence of spent credit: it is inside every "rate-limited" too.
+    const ratePhrased = lowerMsg.includes('rate-limit') || lowerMsg.includes('rate limit') || lowerMsg.includes('temporarily');
 
-    if (status === 402 || (status === 429 && (lowerMsg.includes('credit') || lowerMsg.includes('usage') || lowerMsg.includes('limit') || lowerMsg.includes('exceeded') || lowerMsg.includes('quota')))) {
+    if (status === 402 || (status === 429 && !ratePhrased && (lowerMsg.includes('credit') || lowerMsg.includes('usage') || lowerMsg.includes('exceeded') || lowerMsg.includes('quota')))) {
       errorCategory = 'credit_exhausted';
     } else if (status === 429) {
       errorCategory = 'rate_limited';

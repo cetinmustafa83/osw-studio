@@ -14,6 +14,7 @@ import { getRequestStats, cleanupOldLogs } from '@/lib/logging/request-logger';
 import { getSystemDatabase } from '@/lib/auth/system-database';
 import { promises as fs } from 'fs';
 import path from 'path';
+import { deploymentsStaticRoot } from '@/lib/compiler/deployment-static-dir';
 
 // Read version from package.json
 async function getVersion(): Promise<string> {
@@ -176,7 +177,7 @@ export async function GET() {
       Promise.resolve((db.prepare('SELECT COUNT(*) as count FROM files').get() as { count: number }).count),
       Promise.resolve((db.prepare('SELECT COUNT(*) as count FROM deployments WHERE published_at IS NOT NULL').get() as { count: number }).count),
       countDeploymentDatabases(),
-      getDirectorySize(path.join(process.cwd(), 'public', 'deployments')),
+      getDirectorySize(deploymentsStaticRoot()),
       Promise.resolve(getRequestStats(24)),
       getWhatsNew(),
     ]);
@@ -200,11 +201,11 @@ export async function GET() {
 
     // Get recent deployments (last 5 by updated_at)
     const recentDeployments = db.prepare(`
-      SELECT id, name, slug, enabled, published_at as publishedAt, updated_at as updatedAt
+      SELECT id, name, slug, published_at as publishedAt, updated_at as updatedAt
       FROM deployments
       ORDER BY updated_at DESC
       LIMIT 5
-    `).all() as Array<{ id: string; name: string; slug: string; enabled: number; publishedAt: string | null; updatedAt: string }>;
+    `).all() as Array<{ id: string; name: string; slug: string; publishedAt: string | null; updatedAt: string }>;
 
     // System info
     const memoryUsage = process.memoryUsage();
@@ -251,10 +252,7 @@ export async function GET() {
       },
       whatsNew,
       recentProjects,
-      recentDeployments: recentDeployments.map(deployment => ({
-        ...deployment,
-        enabled: Boolean(deployment.enabled),
-      })),
+      recentDeployments,
     });
 
   } catch (error) {

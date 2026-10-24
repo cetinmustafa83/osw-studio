@@ -7,7 +7,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { promises as fs } from 'fs';
-import path from 'path';
+import { deploymentStaticFile } from '@/lib/compiler/deployment-static-dir';
 
 const MIME_TYPES: Record<string, string> = {
   html: 'text/html',
@@ -48,7 +48,10 @@ export async function GET(
   const requestedPath = pathSegments.length > 0 ? pathSegments.join('/') : 'index.html';
 
   try {
-    const staticFilePath = path.join(process.cwd(), 'public', 'deployments', id, requestedPath);
+    const staticFilePath = deploymentStaticFile(id, requestedPath);
+    if (!staticFilePath) {
+      return new NextResponse('File not found', { status: 404 });
+    }
 
     try {
       await fs.access(staticFilePath);
@@ -64,6 +67,8 @@ export async function GET(
       headers: {
         'Content-Type': mimeType,
         'Cache-Control': 'public, max-age=3600',
+        // Public files; see the /deployments headers in next.config.ts.
+        'Access-Control-Allow-Origin': '*',
       },
     });
   } catch (error) {

@@ -7,15 +7,58 @@ export async function register() {
 
       const { Scheduler } = await import('@/lib/scheduler');
       const { createDeploymentSchedulerTask } = await import('@/lib/scheduler/deployment-scheduler');
+      const { createReviewNotificationTask } = await import('@/lib/scheduler/review-notifications');
+      const { createEmailDeliveryTask } = await import('@/lib/scheduler/email-delivery');
 
       const scheduler = new Scheduler({ pollIntervalMs: 30000 });
       scheduler.registerTask(createDeploymentSchedulerTask());
+      // Composition only: it fills the outbox and stops. Registering it on an instance with no mail
+      // transport is harmless — the queue accumulates and drains once one is configured.
+      scheduler.registerTask(createReviewNotificationTask());
+      // The other half. Also harmless unconfigured: with no transport it holds the queue untouched
+      // rather than spending attempts against a server that does not exist yet.
+      scheduler.registerTask(createEmailDeliveryTask());
       scheduler.start();
     } catch (err) {
       // Browser mode or SQLite not available — skip
       if (process.env.ADMIN_PASSWORD) {
         // Only log in server mode (ADMIN_PASSWORD indicates server deployment)
         console.warn('[Scheduler] Failed to initialize:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // Register any deployment that predates routing rows being written at creation time. Without
+    // a row, resolveDeployment finds the deployment in neither of the two databases it tries, so
+    // analytics, edge functions, the scheduler and the owner's own review copy all act as though
+    // it were deleted. Healing on boot means an admin no longer has to know about the per-workspace
+    // repair endpoint. Runs before the Caddy regeneration below, which reads the same routing
+    // table — a row created here gets its subdomain block on this boot rather than the next one.
+    try {
+      const { listWorkspaces, systemDatabaseExists } = await import('@/lib/auth/system-database');
+      if (systemDatabaseExists()) {
+        const { backfillDeploymentRoutes } = await import('@/lib/auth/default-workspace');
+        let created = 0;
+        for (const workspace of listWorkspaces()) {
+          try {
+            created += backfillDeploymentRoutes(workspace.id);
+          } catch (err) {
+            // One unreadable workspace must not stop the others from being healed.
+            if (process.env.ADMIN_PASSWORD) {
+              console.warn(
+                `[DeploymentRoutes] Backfill failed for workspace ${workspace.id}:`,
+                err instanceof Error ? err.message : err
+              );
+            }
+          }
+        }
+        // Silent when there was nothing to do, which is every boot after the first.
+        if (created > 0) {
+          console.log(`[DeploymentRoutes] Registered ${created} previously unrouted deployment(s)`);
+        }
+      }
+    } catch (err) {
+      if (process.env.ADMIN_PASSWORD) {
+        console.warn('[DeploymentRoutes] Backfill skipped:', err instanceof Error ? err.message : err);
       }
     }
 

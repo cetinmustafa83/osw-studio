@@ -5,20 +5,22 @@
  * React rendering. The ChatPanel hooks into this via process() on each render.
  */
 import type { DebugEvent } from '@/lib/stores/types';
+import { classifyCommand } from '@/lib/agent-activity/classify-command';
 import { INCOMPLETE_PREFIX } from '@/lib/interview/completion';
 
 export interface ToolCall {
   id: string;
   name: string;
   parameters?: any;
-  status?: 'pending' | 'executing' | 'completed' | 'failed';
+  /** `stopped`: still in flight when the run ended, so it never reported back. */
+  status?: 'pending' | 'executing' | 'completed' | 'failed' | 'stopped';
   result?: any;
   error?: string;
 }
 
 export interface TurnItem {
   id: string;
-  type: 'waiting' | 'reasoning' | 'plan' | 'agent' | 'progress' | 'tool' | 'text' | 'error' | 'error_paused' | 'user' | 'synthetic_error' | 'project_context' | 'compaction' | 'ask' | 'interview_gate';
+  type: 'waiting' | 'reasoning' | 'plan' | 'agent' | 'progress' | 'tool' | 'text' | 'error' | 'error_paused' | 'user' | 'synthetic_error' | 'project_context' | 'compaction' | 'ask' | 'approval' | 'interview_gate' | 'notice' | 'api_stopped';
   timestamp: number;
   data: any;
   eventId?: string;
@@ -53,6 +55,8 @@ interface ProcessorState {
   textAccum: Map<string, DeltaAccum>;
   toolParamAccum: Map<string, DeltaAccum>;
   toolCmdCache: Map<string, string | null>;
+  /** The model OpenRouter's free router last answered with in this response, so only a change is shown. */
+  lastRouterModel: string | null;
 }
 
 function extractPartialCmd(raw: string): string | null {
@@ -65,20 +69,19 @@ function extractPartialCmd(raw: string): string | null {
   }
 }
 
-export function classifyBashCommand(cmd: string | string[] | undefined): 'bash' | 'write' | 'status' | 'agent' {
-  if (!cmd) return 'bash';
-  const s = (Array.isArray(cmd) ? cmd.join(' ') : String(cmd)).trimStart();
-  if (/^(?:agent|delegate)\b/.test(s)) return 'agent';
-  if (/^status\b/.test(s)) return 'status';
-  if (/^build\b/.test(s)) return 'status';
-  if (/^cat\s*>/.test(s)) return 'write';
-  if (/^cat\b/.test(s) && /(?<![2&])>>?\s*\//.test(s)) return 'write';
-  if (/^sed\s+-i\b/.test(s)) return 'write';
-  if (/^ss\b/.test(s)) return 'write';
-  if (/^(mkdir|touch|rm|mv|cp)\b/.test(s)) return 'write';
-  if (/^echo\b/.test(s) && /(?<![2&])>>?\s*\//.test(s)) return 'write';
-  if (/<<-?\s*['"]?\w+/.test(s)) return 'write';
-  return 'bash';
+/**
+ * Whether a user-role message came from the harness rather than the person.
+ *
+ * Reminders, nudges and retries are sent as user messages so they steer the model, and the interview
+ * gate's incomplete feedback is too; none of them are anything a person typed, so no surface renders
+ * them as one. Kept here, beside the transcript that first needed it, and imported by anything else
+ * that cuts the stream by request.
+ */
+export function isInjectedUserMessage(content: unknown): boolean {
+  if (typeof content !== 'string') return false;
+  return content.includes('<automated_reminder>')
+    || content.includes('Before finishing, run the status command')
+    || content.includes(INCOMPLETE_PREFIX);
 }
 
 function freshState(): ProcessorState {
@@ -93,6 +96,7 @@ function freshState(): ProcessorState {
     textAccum: new Map(),
     toolParamAccum: new Map(),
     toolCmdCache: new Map(),
+    lastRouterModel: null,
   };
 }
 
@@ -169,7 +173,59 @@ export class EventProcessor {
     ];
 
     for (const event of eventsToProcess) {
+      // "Trying again" only describes the wait it is in. Whatever comes next ends that wait.
+      if (event.event !== 'retry' && event.event !== 'waiting') {
+        state.currentTurn.items = state.currentTurn.items.filter(item => !(item.type === 'notice' && item.data?.kind === 'retrying'));
+      }
       switch (event.event) {
+        case 'retry': {
+          const last = state.currentTurn.items[state.currentTurn.items.length - 1];
+          const data = { kind: 'retrying', provider: event.data?.provider ?? '', status: event.data?.status ?? 0 };
+          if (last?.type === 'notice' && last.data?.kind === 'retrying') last.data = data;
+          else state.currentTurn.items.push({ id: `item-${state.itemIdCounter++}`, type: 'notice', timestamp: event.timestamp, data });
+          break;
+        }
+
+        case 'model_picked':
+          state.currentTurn.items.push({
+            id: `item-${state.itemIdCounter++}`,
+            type: 'notice',
+            timestamp: event.timestamp,
+            data: { kind: 'picked', provider: event.data?.provider ?? '', toModel: event.data?.model ?? '' },
+          });
+          break;
+
+        case 'model_resolved': {
+          // OpenRouter's free router may answer a request with a different model than the last. The
+          // notice goes where that happened, and only when it did, not before every step.
+          const model = event.data?.model ?? '';
+          if (model === state.lastRouterModel) break;
+          state.lastRouterModel = model;
+          state.currentTurn.items.push({
+            id: `item-${state.itemIdCounter++}`,
+            type: 'notice',
+            timestamp: event.timestamp,
+            data: { kind: 'resolved', provider: event.data?.provider ?? '', toModel: model },
+          });
+          break;
+        }
+
+        case 'model_switched':
+          state.currentTurn.items.push({
+            id: `item-${state.itemIdCounter++}`,
+            type: 'notice',
+            timestamp: event.timestamp,
+            data: {
+              kind: 'switched',
+              provider: event.data?.provider ?? '',
+              fromModel: event.data?.fromModel ?? '',
+              toModel: event.data?.toModel ?? '',
+              reason: event.data?.reason ?? 'busy',
+            },
+          });
+          state.currentTurn.items = state.currentTurn.items.filter(item => item.type !== 'waiting');
+          break;
+
         case 'waiting':
           state.currentTurn.items.push({
             id: `item-${state.itemIdCounter++}`,
@@ -392,6 +448,19 @@ export class EventProcessor {
           });
           break;
 
+        case 'approval_required':
+          state.currentTurn.items.push({
+            id: `item-${state.itemIdCounter++}`,
+            type: 'approval',
+            timestamp: event.timestamp,
+            data: {
+              gateKey: event.data?.gateKey,
+              command: event.data?.command,
+              capabilityLabel: event.data?.capabilityLabel,
+            },
+          });
+          break;
+
         case 'agent_message':
           state.currentTurn.items.push({
             id: `item-${state.itemIdCounter++}`,
@@ -423,14 +492,7 @@ export class EventProcessor {
           if (event.version) this.lastEventVersions.set(event.id, event.version);
           const message = event.data?.message;
           if (message?.role === 'user') {
-            // Harness-injected reminders/nudges/retries are wrapped in
-            // <automated_reminder>; they steer the model but are not user input,
-            // so never render them as user messages.
-            if (message.content?.includes('<automated_reminder>')) break;
-            if (message.content?.includes('Before finishing, run the status command')) break;
-          // The interview gate's incomplete feedback is surfaced via the
-          // interview_gate item — don't also render it as a user message.
-          if (message.content?.includes(INCOMPLETE_PREFIX)) break;
+            if (isInjectedUserMessage(message.content)) break;
             const isSyntheticError = message.ui_metadata?.isSyntheticError === true;
             if (!isSyntheticError && state.currentTurn.items.length > 0) {
               state.result.push(state.currentTurn);
@@ -440,6 +502,7 @@ export class EventProcessor {
               };
             }
             if (!isSyntheticError) {
+              state.lastRouterModel = null;
               state.taskStartTime = event.timestamp;
               const lastUsageTurn = [...state.result].reverse().find(t => t.usage);
               if (lastUsageTurn?.usage) {
@@ -567,6 +630,18 @@ export class EventProcessor {
           state.currentTurn.items = state.currentTurn.items.filter(item => item.type !== 'waiting');
           break;
 
+        case 'api_stopped':
+          state.currentTurn.items.push({
+            id: `item-${state.itemIdCounter++}`,
+            type: 'api_stopped',
+            timestamp: event.timestamp,
+            data: event.data,
+          });
+          state.currentTurn.items = state.currentTurn.items.filter(item => item.type !== 'waiting');
+          break;
+
+        // Earlier versions paused on a provider error instead of stopping. Kept so those threads
+        // still render.
         case 'error_paused':
           state.currentTurn.items.push({
             id: `item-${state.itemIdCounter++}`,
@@ -590,9 +665,24 @@ export class EventProcessor {
           state.currentTurn.items = state.currentTurn.items.filter(item => item.type !== 'waiting');
           break;
 
-        case 'checkpoint_created':
+        case 'checkpoint_created': {
+          // Restore and Retry go after the response the checkpoint closes.
+          const items = state.currentTurn.items.filter((item) => item.type !== 'waiting');
+          // A server run snapshots the project before it starts, while the turn holds only the
+          // user's message; that snapshot stays in the checkpoints panel, not under the prompt.
+          if (items.some((item) => item.type === 'user') && items.every((item) => item.type === 'user' || item.type === 'project_context')) break;
+          // A run's last step opens a turn and can end without adding to it, so the checkpoint taken
+          // at the end arrives on an empty turn that the next message would join. It belongs to the
+          // response, which is the last turn already closed.
+          if (items.length === 0) {
+            // Nothing closed yet means the response is older than the events kept here; its
+            // checkpoint has no place in this view, and must not land on the next prompt.
+            if (state.result.length > 0) state.result[state.result.length - 1].checkpointId = event.data?.checkpointId;
+            break;
+          }
           state.currentTurn.checkpointId = event.data?.checkpointId;
           break;
+        }
 
         case 'iteration':
           state.currentTurn.iteration = event.data?.iteration;
@@ -623,9 +713,9 @@ export class EventProcessor {
           if (typeof pti === 'number') {
             agentTool = state.currentIterationTools[pti];
           }
-          if (!agentTool || classifyBashCommand(agentTool.parameters?.command ?? agentTool.parameters?.cmd) !== 'agent') {
+          if (!agentTool || classifyCommand(agentTool.parameters?.command ?? agentTool.parameters?.cmd) !== 'agent') {
             agentTool = state.currentIterationTools.find(
-              t => t.status === 'executing' && classifyBashCommand(t.parameters?.command ?? t.parameters?.cmd) === 'agent'
+              t => t.status === 'executing' && classifyCommand(t.parameters?.command ?? t.parameters?.cmd) === 'agent'
             );
           }
           if (!agentTool) break;
@@ -642,9 +732,18 @@ export class EventProcessor {
         }
 
         case 'stopped':
-        case 'task_complete':
+        case 'task_complete': {
           state.currentTurn.items = state.currentTurn.items.filter(item => item.type !== 'waiting');
+          // A tool still in flight when the run ends never reports back; without this it spins
+          // for good.
+          for (const turn of [...state.result, state.currentTurn]) {
+            for (const item of turn.items) {
+              const tool = item.type === 'tool' ? (item.data as ToolCall) : null;
+              if (tool && (tool.status === 'pending' || tool.status === 'executing')) tool.status = 'stopped';
+            }
+          }
           break;
+        }
       }
     }
 

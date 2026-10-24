@@ -19,10 +19,11 @@ Server Mode unlocks powerful backend capabilities for your published deployments
 
 Backend features are **project-scoped** — they belong to the project, not to a specific deployment. When you publish the project, its backend features are extracted into the deployment's runtime database. The same project can be published multiple times; each deployment gets a snapshot of the project's backend features at publish time.
 
-You can manage backend features in two places:
+You can manage backend features in three places:
 
 1. **Project Settings** (primary, in the workspace): Click **Project Settings** in the workspace header to open a modal with Schema, Functions, Helpers, Secrets, and Schedules tabs. Changes take effect in the project and will be included in the next publish.
 2. **Deployment Server Settings** (for an already-published deployment): Open the deployment in the Admin Dashboard to inspect and tweak the runtime copy of its backend. This is useful for rotating secrets or debugging a published deployment without re-publishing from the project.
+3. **MCP connector**: An outside agent with `projects:write` can list, create, replace and delete functions, schedules and secrets on the project (`backend_list`, `backend_upsert`, `backend_delete`). Secret values can be set and are never returned. SQL against a deployment's live tables is `deployments_sql` (the `deploy` scope). See [MCP Server](?doc=mcp-server).
 
 ## Prerequisites
 
@@ -137,6 +138,10 @@ request.path     // URL path after function name
 request.params   // Path parameters (if any)
 ```
 
+`request.headers` carries `accept`, `accept-language`, `content-type`, `content-length`, `origin`, `referer`, `user-agent`, any `x-` header the caller sent (except `x-instance-api-key`), and `cookie`. The cookie header has OSW Studio's own cookies (every name starting `osw_`) removed, so a function sees the cookies its site set and never the visitor's studio session.
+
+When a function sets response headers (the third argument to `Response.json`), only `content-type`, `content-disposition`, `content-language`, `cache-control`, `expires`, `vary`, `location`, `etag`, `last-modified`, `x-` headers (except proxy and framework control headers such as `x-accel-redirect`, `x-sendfile` and `x-middleware-*`) and `set-cookie` are passed on. A `set-cookie` for an `osw_` name is dropped, and a `Domain` attribute is removed so the cookie stays on the site's host.
+
 #### `db` Object (Database)
 ```javascript
 // Execute SELECT queries
@@ -183,8 +188,9 @@ const res = await fetch('https://api.example.com/users', {
 - 10 second timeout per request
 - 5MB max response body
 - Only `http://` and `https://` protocols allowed
-- Private IPs blocked in production (localhost, 10.x.x.x, 172.16-31.x.x, 192.168.x.x, 169.254.x.x)
-- Development mode allows local requests for testing
+- Private and internal addresses are refused: loopback, `localhost`, private ranges (10.x, 172.16-31.x, 192.168.x), link-local and cloud metadata (169.254.x), 100.64.x, IPv6 loopback and private ranges, and any name that resolves to one of them
+- Redirects are followed (up to 5) and each one is checked the same way; `Authorization` and `Cookie` headers are dropped when a redirect goes to another origin
+- To let functions reach local services (for example an API on the same machine), set `FUNCTIONS_ALLOW_PRIVATE_FETCH=true` on the server
 
 #### `atob` / `btoa` Functions
 ```javascript
@@ -923,8 +929,8 @@ When a deployment is selected, a hidden `/.server/` folder appears in the file e
 | `db/schema.sql` | Database schema |
 
 These files reflect the project's backend feature state:
-- **Schema** (`db/schema.sql`) is read-only — edit schema by running SQL in Project Settings or via the AI's `sqlite3` shell command
-- **Functions, helpers, secrets, and schedules** can be created and edited by the AI using shell commands. Changes update the corresponding records in the project's database
+- **Schema** (`db/schema.sql`) is read-only — edit schema by running SQL in Project Settings or via the AI's `sqlite3` bash command
+- **Functions, helpers, secrets, and schedules** can be created and edited by the AI using bash commands. Changes update the corresponding records in the project's database
 
 Files are transient in the sense that they're regenerated from the project's backend state — you don't commit them manually.
 
@@ -966,4 +972,4 @@ To see the `/.server/` folder:
 2. Select **Show Hidden Files**
 3. Look for the folder with the orange server icon
 
-See also: **[Server Mode > Server Context Integration](?doc=server-mode#server-context-integration)**
+See also: **[Server Mode > Server Context Integration](?doc=server-mode#server-context-integration)** · **[MCP Server](?doc=mcp-server)**

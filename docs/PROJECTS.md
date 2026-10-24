@@ -10,19 +10,23 @@
 2. Click **+ New Project**
 3. Enter a project name
 4. Choose a template:
-   - **Website Starter** - Minimal starting point with basic HTML/CSS/JS structure
-   - **Starter (Handlebars)** - Handlebars starter with templating
-   - **Example Studios** - Pre-built multi-page portfolio example
-   - **Starter (React + TypeScript)** - Minimal React app with auto-bundling
-   - **React Demo: Task Tracker** - Interactive task tracker showcasing React components and state
-   - **Starter (Preact + TypeScript)** - Lightweight React alternative with signals
-   - **Starter (Svelte)** - Svelte 5 app with compile-time reactivity
-   - **Starter (Vue)** - Vue 3 app with Composition API
-   - **Starter (Python)** - Python script with Pyodide WASM runtime
-   - **Starter (Lua)** - Lua script with wasmoon WASM runtime
-   - **Landing Page with Contact Form** - Contact form with Resend email (Backend)
-   - **Blog with Comments** - Blog with auth and moderated comments (Backend)
+   The list is grouped by what you're setting out to make. A few of the twenty:
+   - **Handlebars Starter** - an empty website with partials and a data file (the default)
+   - **Static Starter** - an empty website in plain HTML, CSS and JavaScript
+   - **Business Website** - one page for a local business: services, prices, hours, location
+   - **Portfolio & CV** - one page about one person: selected work, bio, work history
+   - **LLM Wiki** - a knowledge base the assistant writes and keeps current as you add sources
+   - **Projects & Tasks** - a board of what you are working on, kept in order by the assistant
+   - **Store Locator** - a searchable map of your locations, ready to embed elsewhere
+   - **Guided Chat** - a chat widget with pre-set replies, needing no backend
+   - **AI Assistant** - a chat page whose key stays in a server function (Backend)
+   - **Landing Page with Contact Form** - contact form with Resend email (Backend)
+   - **Blog with Comments** - blog with auth and moderated comments (Backend)
+   - **Spring Boot REST API** - a Java service you edit here and build elsewhere
+   - **Runtime starters** - a closed section holding the eight minimal setups, one per runtime
    - Or select any custom template you've created
+
+   See [Templates](TEMPLATES.md) for the full list.
 5. Optionally add a description
 6. Click **Create Project**
 
@@ -73,7 +77,7 @@ See **[Server Mode → Server Context Integration](?doc=server-mode#server-conte
 Talk to AI to build and modify your project. The chat panel has two modes:
 
 **Chat Mode** (read-only):
-- AI uses read-only shell commands
+- AI uses read-only bash commands
 - Explore and discuss without making changes
 - See how the AI understands your project
 - Perfect for planning before building
@@ -119,9 +123,10 @@ See your website in real-time:
 - Click links to navigate
 - Test responsive design with mobile/tablet/desktop size presets
 - Click **Maximize** to fill the whole screen with the preview (hides all other panels)
-- Open in new tab for full testing
 - Use the **focus tool** to select specific elements and add them to message context for targeted AI edits
 - Drag **semantic blocks** from the Blocks palette onto the preview — the AI writes code that fits your project
+
+The preview runs isolated from the studio: a project's `localStorage`, `sessionStorage` and cookies are kept in memory per project until you reload or close the studio, and IndexedDB is not available. Test IndexedDB on a published or exported copy.
 
 ### Console (Python/Lua)
 
@@ -175,6 +180,29 @@ The ZIP contains:
 
 **[Deployment guide →](?doc=deploying-sites)**
 
+### Download the Project
+
+Export as ZIP gives you the compiled site, the pages a web host serves. Downloading gives you the project itself, so you can work on it in another editor and bring it back.
+
+1. Open the **File Explorer** panel
+2. Click the **Download** icon in the panel header
+3. Save the `.zip`
+
+Inside you get:
+- Every file at its real path, including `.PROMPT.md` and other dot-files
+- `project.json`, holding the runtime, entry point and other settings
+- `.server/`, with each edge and server function as an editable `.js` file next to a small `.json` holding its settings — its description and whether it's enabled, plus the method and timeout for an edge function — and a `README.md` explaining the layout
+
+Secret **values** are never included. Their names and descriptions are, so you can see what the project expects.
+
+**Which one do I want?**
+
+| | Use |
+|---|---|
+| **Export as ZIP** | Publishing to a web host |
+| **Download** | Editing elsewhere, or keeping a copy of the project |
+| **Export as JSON** | A backup with chat history and checkpoints |
+
 ### Export as JSON (Backup)
 
 Save your entire project including chat history and checkpoints:
@@ -190,14 +218,35 @@ Use this to:
 - Share projects with others
 - Keep complete history
 
-### Import JSON Files
+### Importing
 
-Restore a backed-up project:
+You can bring in a downloaded `.zip`, a folder of files, or a `.json` backup.
 
-1. Click **Projects** in sidebar
-2. Click **Import Project**
-3. Select your `.json` backup file
-4. Project loads with full history
+**As a new project:**
+
+1. Click **Projects** in the sidebar
+2. Click **Import** and choose **From a file** or **From a folder**
+3. Review what will be created, then confirm
+
+**Into the project you have open:**
+
+1. Open the **File Explorer** panel
+2. Click the **Import** icon in the panel header
+3. Review what will change, then confirm
+
+Nothing is written until you confirm. Before that you see what will be added, what already exists, what is identical, and anything that can't be imported along with the reason.
+
+**When a file already exists**, choose per file, or set one choice for all of them:
+
+- **Keep mine** - leave the project's copy alone
+- **Replace** - take the version from the archive
+- **Keep both** - bring the new one in under a different name, like `logo (2).svg`
+
+Importing into an existing project takes a checkpoint first, so the file changes can be undone in one step from **Checkpoints**. A replaced server function or a changed runtime is not recoverable, so those are called out separately while you're deciding.
+
+A `.json` backup imports the old way, without a preview.
+
+**Note:** an archive may carry server functions, secrets and schedules. They come across and stay with the project, but they only run in Server Mode.
 
 ---
 

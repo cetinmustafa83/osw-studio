@@ -62,9 +62,26 @@ export function getWorkspaceAdapter(workspaceId: string): SQLiteAdapter {
   }
 
   const dbPath = path.join(getDataDir(), 'workspaces', workspaceId, 'osws.sqlite');
-  const adapter = new SQLiteAdapter(dbPath);
+  const adapter = new SQLiteAdapter(dbPath, workspaceId);
   workspaceAdapters.set(workspaceId, { adapter, lastAccess: Date.now() });
   return adapter;
+}
+
+/**
+ * Close a workspace's adapter and drop it from the cache.
+ *
+ * Deleting a workspace removes its directory, and a cached adapter would otherwise keep the
+ * database handle open over the deleted file and hand a later request a connection to it.
+ */
+export function closeWorkspaceAdapter(workspaceId: string): void {
+  const cached = workspaceAdapters.get(workspaceId);
+  if (!cached) return;
+  try {
+    cached.adapter.close?.();
+  } catch {
+    // Already closed, or the file is gone. Dropping it from the cache is what matters.
+  }
+  workspaceAdapters.delete(workspaceId);
 }
 
 /**

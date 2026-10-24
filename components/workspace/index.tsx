@@ -8,7 +8,7 @@ import { FileExplorer } from '@/components/file-explorer';
 import { MultiTabEditor, openFileInEditor } from '@/components/editor/multi-tab-editor';
 import { MultipagePreview, MultipagePreviewHandle } from '@/components/preview/multipage-preview';
 import { Button } from '@/components/ui/button';
-import { ArrowLeft, MessageSquare, FolderTree, Code2, Eye, Settings, Save, Bug, RotateCcw, History, Terminal as TerminalIcon, Sparkles, ChevronDown, ChevronUp, EllipsisVertical, Upload } from 'lucide-react';
+import { ArrowLeft, MessageSquare, FolderTree, Code2, Eye, Settings, Save, Bug, RotateCcw, History, Terminal as TerminalIcon, Sparkles, ChevronDown, ChevronUp, EllipsisVertical, Upload, ListTree, Undo2, Redo2 } from 'lucide-react';
 import { AppHeader, HeaderAction } from '@/components/ui/app-header';
 import { PendingImage, PendingAudio, PendingFile } from '@/lib/llm/multi-agent-orchestrator';
 import { configManager, migrateBackendKey } from '@/lib/config/storage';
@@ -17,10 +17,14 @@ import { useWorkspaceStore } from '@/lib/stores/workspace';
 import type { InterviewTemplate, InterviewHandoff } from '@/lib/interview/types';
 import { track } from '@/lib/telemetry';
 import { bucketInterviewTemplateId } from '@/lib/telemetry/tool-analytics';
-import { PANEL_MAP } from '@/lib/stores/slices/layout';
+import { PANEL_MAP, pickEvictionTarget, visiblePanelKeys } from '@/lib/stores/slices/layout';
+import { PROJECT_BUSY_NOTICE } from '@/lib/stores/slices/orchestrator';
 import { useCostSettings } from '@/lib/hooks/use-cost-settings';
 import { getModelInputModalities } from '@/lib/llm/providers/registry';
 import { isProjectProviderReady } from '@/lib/llm/models/project-assignment';
+import type { ModelRef } from '@/lib/llm/models/assignment';
+import { continueAfterStop } from '@/lib/llm/continue-prompt';
+import { createOpenCheckpoint } from './open-checkpoint';
 import { resolveActiveAssignment } from '@/lib/llm/models/template-store';
 import { toast } from 'sonner';
 import { debugEventsState } from '@/lib/llm/debug-events-state';
@@ -35,34 +39,229 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { checkpointManager } from '@/lib/vfs/checkpoint';
+import { checkpointManager, isEmptyPreview, type BackendRestorePreview } from '@/lib/vfs/checkpoint';
+import { RestoreSecretsDialog } from '@/components/restore-secrets-dialog';
 import { saveManager } from '@/lib/vfs/save-manager';
+import { flushEditorToVfs } from '@/lib/vfs/flush-editor';
 import { GuidedTourOverlay } from '@/components/guided-tour/overlay';
 import { useGuidedTour } from '@/components/guided-tour/context';
 import { GuidedTourTranscriptEvent } from '@/components/guided-tour/types';
 import { FocusContextPayload } from '@/lib/preview/types';
+import { elementKind } from '@/lib/preview/toolbar-dom';
 import type { PlacedBlock } from '@/lib/semantic-blocks/types';
-import type { PlacementResult } from '@/lib/preview/types';
+import type { PlacementResult, PreviewHostMessage, PreviewMessage, ToolbarAction } from '@/lib/preview/types';
 import { getBlockById } from '@/lib/semantic-blocks/registry';
 import { DebugPanel } from '@/components/debug-panel';
 import { ChatPanel } from '@/components/chat-panel';
 import { DeploymentSelector } from '@/components/workspace/deployment-selector';
+import { useTranslations } from 'next-intl';
+import { translator } from '@/lib/i18n/runtime';
+import { useLocalFormat } from '@/lib/i18n/use-local-format';
 import { CheckpointPanel } from '@/components/checkpoint-panel';
 import { ProjectSettingsModal } from '@/components/project-backend';
 import { SkillsPanel } from '@/components/workspace/skills-panel';
-import { PanelDragProvider } from '@/components/ui/panel';
+import { PanelDragProvider, PanelContainer, PanelHeader } from '@/components/ui/panel';
+import { ElementsPanel, type ElementsPanelHandle, type ElementsTab } from '@/components/elements-panel';
+import { buildApplyStyle, buildRemoveStyle, toPreviewSelection } from '@/components/styles-content/commit';
+import { ImagePicker } from '@/components/image-picker';
+import { applyImageSrc } from '@/lib/direct-edit/apply-image';
+import { TextPopover } from '@/components/text-popover';
+import { applyText, readSourceText } from '@/lib/direct-edit/apply-text';
+import { useProjectColorTokens } from '@/components/styles-content/use-tokens';
+import { useSelectedImageUrl } from '@/components/styles-content/use-image-url';
+import { applyStyleOverride, readOverriddenProperties, removeStyleOverride } from '@/lib/direct-edit/apply-style';
 import { ConsolePanel } from '@/components/console';
 import { drainRuntimeErrors, peekRuntimeErrors, formatRuntimeErrors } from '@/lib/preview/runtime-errors';
+import { supportsDirectEditing } from '@/lib/runtimes/registry';
+import { useMobileViewport } from '@/lib/hooks/use-mobile-viewport';
+import { SimpleThread } from '@/components/quick-edit/thread';
+import { splitRuns } from '@/lib/quick-edit/runs';
+import { undoTarget, redoTarget } from '@/lib/quick-edit/undo';
 
 interface WorkspaceProps {
   project: Project;
   onBack: () => void;
+  /** Names the page Back returns to, which is whichever one the project was opened over. */
+  backLabel?: string;
   workspaceId?: string;
+  /**
+   * The page the preview should open on, when the caller opened this project to look at something
+   * specific — the review comment inbox is the first. One-shot: the preview uses it for the first
+   * compile only, so navigating away from it sticks.
+   */
+  initialPreviewPath?: string;
 }
 
 type FocusTarget = FocusContextPayload & { timestamp: number };
 
-export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
+/** What makes two focus selections "the same one" for the 400 ms click dedup. */
+function focusSignature(selection: FocusContextPayload): string {
+  return `${selection.domPath || ''}::${selection.tagName || ''}::${selection.outerHTML ? selection.outerHTML.length : 0}`;
+}
+
+/**
+ * What to do with the focus context when the preview frame announces a fresh document.
+ *
+ * @param selectedOnPath the preview path the selection was made on, or null when unrecorded
+ * @param activePath     the path the frame has just loaded
+ */
+export function focusReloadAction(
+  focus: FocusContextPayload | null,
+  selectedOnPath: string | null,
+  activePath: string | null,
+): { kind: 'none' } | { kind: 'clear' } | { kind: 'resolve'; domPath: string } {
+  // Nothing selected, or a selection with no positional handle to re-resolve by. Clearing here
+  // would take away a selection the recompile did not actually invalidate.
+  if (!focus || !focus.domPath) return { kind: 'none' };
+  // An unrecorded path is not evidence of a navigation — a selection can predate the recording —
+  // so it re-resolves. The domPath still has to match an element, and null is the answer if it does
+  // not; a navigation, by contrast, is a positive signal and clears.
+  if (selectedOnPath !== null && selectedOnPath !== activePath) return { kind: 'clear' };
+  return { kind: 'resolve', domPath: focus.domPath };
+}
+
+/** Controls whether provenance is injected into the preview. */
+export const STYLE_DISMISSES_TOOLBAR = false;
+
+/** Opens the Inspector if not already open, avoiding a redundant togglePanel call. */
+export function applyToolbarAction(
+  action: ToolbarAction,
+  layout: { showElements: boolean; togglePanel: (panel: string) => void },
+  styleDismisses: boolean = STYLE_DISMISSES_TOOLBAR,
+): {
+  tab: ElementsTab | null;
+  clearSelection: boolean;
+  include: boolean;
+  replaceImage: boolean;
+  editText: boolean;
+} {
+  const base = { tab: null, clearSelection: false, include: false, replaceImage: false, editText: false };
+  if (action === 'dismiss') {
+    return { ...base, clearSelection: true };
+  }
+  if (action === 'replace') {
+    // The picker opens over the workspace and the selection stays exactly as it is: the write it
+    // performs is resolved from *this* selection, and the recompile that follows is what brings the
+    // toolbar back. Clearing here would take away the element the dialog is about.
+    return { ...base, replaceImage: true };
+  }
+  if (action === 'text') {
+    // Same bargain as `replace`, and for the same reason: the popover reads and writes through
+    // *this* selection's provenance, so clearing it here would leave the dialog about nothing.
+    return { ...base, editText: true };
+  }
+  if (action === 'include') {
+    // The selection is untouched: including it in the message is not selecting it again, and the
+    // toolbar has to survive the send. What `include` *means* is the behaviour split.
+    return { ...base, include: true };
+  }
+  if (!layout.showElements) layout.togglePanel('elements');
+  return { ...base, tab: 'styles', clearSelection: styleDismisses };
+}
+
+/** Which preview a selection was made in. Desktop only: the mobile mount has no toolbar wiring. */
+export type SelectionSurface = 'desktop' | 'mobile';
+
+/**
+ * Where the dashed outline goes while the pointer is on the Styles tab's `Select element` button.
+ * 'panel' when the preview is already open; 'route' when closed (routed through sidebar hover).
+ */
+export type PreviewHoverHighlight = 'clear' | 'panel' | 'route';
+
+export function previewHoverHighlight(input: { hovering: boolean; previewOpen: boolean }): PreviewHoverHighlight {
+  if (!input.hovering) return 'clear';
+  return input.previewOpen ? 'panel' : 'route';
+}
+
+/** Toggles the focus picker. Both controls (header crosshair, Inspector button) share this flag. */
+export function focusToolPress(input: { armed: boolean }): { armed: boolean; openPreview: boolean } {
+  return input.armed ? { armed: false, openPreview: false } : { armed: true, openPreview: true };
+}
+
+/**
+ * Returns whether a selection should auto-include as chat context.
+ * Mobile and non-direct-edit runtimes always include; desktop includes only when the
+ * toolbar's include button was pressed and the domPath has not changed.
+ */
+export function focusInclusionAfterWrite(
+  previous: { domPath: string } | null,
+  next: { domPath: string } | null,
+  included: boolean,
+  surface: SelectionSurface,
+  directEdit: boolean = true,
+): boolean {
+  // A deselect lowers the flag on both surfaces, and it is checked first for that reason: on mobile
+  // every *selection* raises it, and reading that rule before this one would raise it on the way out.
+  if (!next) return false;
+  // The rule is not really about the surface: it is about whether a control exists that can raise
+  // the flag deliberately. Mobile has no toolbar, and neither does a runtime whose elements carry no
+  // provenance — so in both, selecting *is* the act of including, or the selection could never reach
+  // the agent at all.
+  if (surface === 'mobile' || !directEdit) return true;
+  if (!included) return false;
+  if (!previous) return false;
+  if (!previous.domPath || !next.domPath) return false;
+  return previous.domPath === next.domPath;
+}
+
+/** Desktop keeps the selection on release; mobile clears both selection and inclusion. */
+export function focusInclusionRelease(surface: SelectionSurface): { clearSelection: boolean } {
+  return { clearSelection: surface === 'mobile' };
+}
+
+/** Formats the selection as chat context only when focusIncluded is true. */
+export function focusMessageContext<T extends { domPath: string }>(
+  focus: T | null,
+  included: boolean,
+  formatBlock: (target: T) => string,
+): { promptBlock: string | null; generationFocus: T | null } {
+  if (!focus || !included) return { promptBlock: null, generationFocus: null };
+  return { promptBlock: formatBlock(focus), generationFocus: focus };
+}
+
+/** The panel set quick edit shows, in order; the store's order is not consulted. */
+/**
+ * A panel button's tooltip in that panel's colour, on the app tooltip's tinted treatment: a 15% tint
+ * of the colour on the popover surface, the colour as text, and a 40% border.
+ */
+function panelTooltipStyle(token: string, fallback?: string): React.CSSProperties {
+  const colour = fallback ? `var(--button-${token}-active, ${fallback})` : `var(--button-${token}-active)`;
+  return {
+    backgroundColor: `color-mix(in oklab, ${colour} 15%, var(--popover))`,
+    color: colour,
+    borderColor: `color-mix(in oklab, ${colour} 40%, transparent)`,
+  };
+}
+
+/** The guided tour holds the composer for the whole of its run, wrap-up included. */
+export function tourLocksInput(tour: { status: string }): boolean {
+  return tour.status === 'running';
+}
+
+/**
+ * Whether leaving the workspace goes ahead. Unsaved changes ask first; during generation the user
+ * leaves freely, as the generation shelf carries the run's status.
+ */
+export function mayLeave(state: { generating: boolean; isDirty: boolean }, ask: () => boolean): boolean {
+  if (!state.generating && state.isDirty) return ask();
+  return true;
+}
+
+/** Continue a stopped task, on the model the person picked on its card when they picked one. */
+export function continueHandler(generate: (prompt: string) => unknown): (withModel?: ModelRef) => void {
+  return (withModel) => continueAfterStop(withModel, generate);
+}
+
+const QUICK_PANEL_ORDER = ['chat', 'preview', 'elements'];
+
+export function Workspace({ project, onBack, backLabel, workspaceId, initialPreviewPath }: WorkspaceProps) {
+  const t = useTranslations('workspace');
+  const tc = useTranslations('common');
+  const tp = useTranslations('preview');
+  const { number } = useLocalFormat();
+  // The page the preview is on, for suggestions that are scoped to particular pages. Null until the
+  // preview reports one, which selectPromptSuggestions reads as "offer everything".
+  const [previewPath, setPreviewPath] = useState<string | null>(initialPreviewPath ?? null);
   const refreshTrigger = useWorkspaceStore(s => s.refreshTrigger);
   const generating = useWorkspaceStore(s => s.generating);
   const debugEvents = useWorkspaceStore(s => s.debugEvents);
@@ -71,11 +270,39 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   const projectCost = useWorkspaceStore(s => s.projectCost);
   const addDebugEvent = useWorkspaceStore(s => s.addDebugEvent);
   const isDirty = useWorkspaceStore(s => s.isDirty);
+
+  useEffect(() => {
+    const onNeedsRetry = (event: Event) => {
+      const id = (event as CustomEvent<{ projectId?: string }>).detail?.projectId;
+      if (id === project.id) useWorkspaceStore.getState().markDirty();
+    };
+    window.addEventListener('osw-sync-needs-retry', onNeedsRetry);
+    return () => window.removeEventListener('osw-sync-needs-retry', onNeedsRetry);
+  }, [project.id]);
   const saveInProgress = useWorkspaceStore(s => s.saveInProgress);
   const entryPoint = useWorkspaceStore(s => s.entryPoint);
   const projectRuntime = useWorkspaceStore(s => s.projectRuntime);
   const focusContext = useWorkspaceStore(s => s.focusContext);
+  const focusIncluded = useWorkspaceStore(s => s.focusIncluded);
   const mode = useWorkspaceStore(s => s.mode);
+  /**
+   * Quick edit: the same desktop tree with the studio parts left out. Chat and preview only, no
+   * rail, no Deploy or Settings, the conversation as a thread of runs rather than a transcript.
+   * On a phone it is the site with the dock over it instead of the panel switcher.
+   */
+  const quick = useWorkspaceStore(s => s.quickEdit);
+  // Once per project opened on the quick surface. `mode_switch` covers the agent's mode, not the
+  // surface, so without this the analytics could not say whether quick edit is used at all.
+  useEffect(() => {
+    if (quick) track('quick_edit_opened');
+  }, [quick, project.id]);
+  const [checkpointIds, setCheckpointIds] = useState<string[]>([]);
+  const [undoCursor, setUndoCursor] = useState<string | null>(null);
+  /** Quick edit's own panel pair, kept out of the store so the studio's saved layout is untouched. */
+  // The inspector starts closed: quick edit opens on the conversation and the page, and the
+  // inspector is something you reach for. Opened by its rail button, or by the preview
+  // toolbar's Style action on a selection.
+  const [quickPanels, setQuickPanels] = useState({ chat: true, preview: true, elements: false });
   const activeInterview = useWorkspaceStore(s => s.activeInterview);
   const runtimeErrors = useWorkspaceStore(s => s.runtimeErrors);
   const initialCheckpointId = useWorkspaceStore(s => s.initialCheckpointId);
@@ -83,10 +310,19 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   const backendEnabled = useWorkspaceStore(s => s.backendEnabled);
   const selectedDeploymentId = useWorkspaceStore(s => s.selectedDeploymentId);
   const activeMobilePanel = useWorkspaceStore(s => s.activeMobilePanel);
+  // Which of the two trees is on screen. Only the Inspector's frame plumbing reads it, to pick the
+  // iframe and the panel it is allowed to address.
+  const mobileViewport = useMobileViewport();
   const mobileOverflowOpen = useWorkspaceStore(s => s.mobileOverflowOpen);
   const placedBlocks = useWorkspaceStore(s => s.placedBlocks);
   const paletteOpen = useWorkspaceStore(s => s.paletteOpen);
   const [publishOpen, setPublishOpen] = useState(false);
+  // Set when a restore would cost a stored secret value; held until the user confirms or cancels.
+  const [pendingRestore, setPendingRestore] = useState<{
+    preview: BackendRestorePreview;
+    description?: string;
+    restore: () => Promise<void>;
+  } | null>(null);
 
   // After an OAuth round-trip started from Deploy (grant/reconnect), reopen the Deploy dialog
   // for this project so the user lands back where they left off instead of in the workspace.
@@ -100,16 +336,80 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   }, [project.id]);
 
   const lastFocusSignatureRef = useRef<{ signature: string; timestamp: number } | null>(null);
+  /**
+   * The preview path the current focus context was selected on, or null when there is no selection.
+   *
+   * `FocusContextPayload.domPath` carries no page identity, so this is the only thing that can tell
+   * a recompile of the same page (re-resolve) from a navigation to another one (clear).
+   */
+  const focusPathRef = useRef<string | null>(null);
   const previewRef = useRef<MultipagePreviewHandle>(null);
+  const elementsPanelRef = useRef<ElementsPanelHandle>(null);
+  /**
+   * The *desktop* preview's handle, specifically.
+   *
+   * The desktop block (`hidden md:flex`) and the mobile block (`flex md:hidden`) are both always in
+   * the React tree — the mobile one is hidden by CSS, not unmounted, and its preview renders
+   * whenever `activeMobilePanel === 'preview'`, which is the store's default. Both pass
+   * `previewRef`, and the mobile instance commits last, so on a desktop viewport `previewRef` points
+   * at a hidden frame that was compiled without provenance.
+   *
+   * That is a pre-existing hazard for every consumer of `previewRef` and is deliberately left
+   * alone. The Elements tree cannot live with it: `sendToFrame` addresses one specific iframe, and
+   * addressing the hidden one would serialize a document with no `data-osw-src` in it at all. So the
+   * tree keeps its own reference to the instance whose props it is wired to.
+   */
+  const desktopPreviewRef = useRef<MultipagePreviewHandle | null>(null);
+  // Stable, so it runs on mount and unmount only. An inline callback ref would re-run on every
+  // render and start reordering which instance `previewRef` ends up holding.
+  const attachDesktopPreview = useCallback((handle: MultipagePreviewHandle | null) => {
+    previewRef.current = handle;
+    desktopPreviewRef.current = handle;
+  }, []);
+  /**
+   * The *mobile* preview's handle, for the same reason the desktop one is kept separately.
+   *
+   * The Inspector runs on both trees now, and `sendToFrame` addresses one iframe. On a phone the
+   * desktop instance is mounted but CSS-hidden and its document is the wrong one to ask, so the
+   * frame plumbing resolves the handle by viewport rather than reaching for either directly.
+   *
+   * It still writes `previewRef` because the mobile mount always did (it was `ref={previewRef}`),
+   * and that ref's instance-ordering hazard is documented above and deliberately left as it was.
+   */
+  const mobilePreviewRef = useRef<MultipagePreviewHandle | null>(null);
+  const attachMobilePreview = useCallback((handle: MultipagePreviewHandle | null) => {
+    previewRef.current = handle;
+    mobilePreviewRef.current = handle;
+  }, []);
+  /**
+   * The mobile Inspector's own handle, for the same reason as the previews: both trees are
+   * mounted, so one shared ref would be owned by whichever committed last — the hidden one.
+   */
+  const mobileElementsPanelRef = useRef<ElementsPanelHandle>(null);
+  /**
+   * The visible tree, as a ref.
+   *
+   * The frame's replies are dispatched by handlers that sit in the preview's message-listener
+   * dependencies, so they have to keep stable identities; reading the viewport as a value would
+   * make each of them change when the breakpoint is crossed. A ref keeps them at `[]` deps and
+   * still answers with the current surface.
+   */
+  const mobileViewportRef = useRef(false);
+  mobileViewportRef.current = mobileViewport;
+  const inspectorTargets = useCallback(() => (mobileViewportRef.current
+    ? { panel: mobileElementsPanelRef.current, preview: mobilePreviewRef.current, surface: 'mobile' as const }
+    : { panel: elementsPanelRef.current, preview: desktopPreviewRef.current, surface: 'desktop' as const }), []);
   const generatingRef = useRef(false);
   const handleGenerateRef = useRef<((promptText?: string, images?: PendingImage[], audio?: PendingAudio[], files?: PendingFile[]) => Promise<void>) | null>(null);
+  // Both declared before their handlers, which the Styles tab's callbacks need and which are defined
+  // further down this component.
+  const handleFileSelectRef = useRef<((file: VirtualFile) => void) | null>(null);
   const storeSetMode = useWorkspaceStore(s => s.setMode);
   const storeSetActiveInterview = useWorkspaceStore(s => s.setActiveInterview);
-  const storeFocusContext = useWorkspaceStore(s => s.setFocusContext);
   const { state: tourState, setWorkspaceHandler } = useGuidedTour();
   const tourStep = tourState.currentStep?.id;
   const tourRunning = tourState.status === 'running';
-  const isTourLockingInput = tourRunning && tourStep !== 'wrap-up';
+  const isTourLockingInput = tourLocksInput(tourState);
 
   // Keep generatingRef in sync for runtime error listener
   useEffect(() => { generatingRef.current = generating; }, [generating]);
@@ -117,11 +417,9 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   // Guard against accidental navigation away with unsaved changes
   // During generation, let the user leave freely — the generation shelf handles status
   const guardedBack = useCallback(() => {
-    if (!generating && isDirty) {
-      if (!window.confirm('You have unsaved changes. Leave anyway?')) return;
-    }
+    if (!mayLeave({ generating, isDirty }, () => window.confirm(t('leaveUnsavedConfirm')))) return;
     onBack();
-  }, [generating, isDirty, onBack]);
+  }, [generating, isDirty, onBack, t]);
 
   // Reattach to any server-side tasks that were running before page reload
   useEffect(() => {
@@ -206,15 +504,41 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   
   // Console panel — visible by default for terminal-mode runtimes (Python, Lua), togglable for all
 
-  const showChat = useWorkspaceStore(s => s.showChat);
-  const showFiles = useWorkspaceStore(s => s.showFiles);
-  const showEditor = useWorkspaceStore(s => s.showEditor);
-  const showPreview = useWorkspaceStore(s => s.showPreview);
-  const showCheckpoints = useWorkspaceStore(s => s.showCheckpoints);
+  const storeShowChat = useWorkspaceStore(s => s.showChat);
+  const storeShowFiles = useWorkspaceStore(s => s.showFiles);
+  const storeShowEditor = useWorkspaceStore(s => s.showEditor);
+  const storeShowPreview = useWorkspaceStore(s => s.showPreview);
+  const storeShowCheckpoints = useWorkspaceStore(s => s.showCheckpoints);
+  // Quick edit fixes the panel set without touching the store, so it never writes into the layout
+  // the studio has saved.
+  // With both quick panels off there is nothing to look at, so the preview stands in.
+  const showChat = quick ? quickPanels.chat : storeShowChat;
+  const showFiles = !quick && storeShowFiles;
+  const showEditor = !quick && storeShowEditor;
+  const showPreview = quick ? quickPanels.preview || !quickPanels.chat : storeShowPreview;
+  const showCheckpoints = !quick && storeShowCheckpoints;
   const showDebugPanel = useWorkspaceStore(s => s.showDebugPanel);
   const showProjectSettingsModal = useWorkspaceStore(s => s.showProjectSettingsModal);
   const showSkillsPanel = useWorkspaceStore(s => s.showSkillsPanel);
-  const showConsole = useWorkspaceStore(s => s.showConsole);
+  const storeShowConsole = useWorkspaceStore(s => s.showConsole);
+  const showConsole = !quick && storeShowConsole;
+  // Gates the preview's provenance instrumentation, which is off for everyone else: the publish,
+  // export and thumbnail paths must never see `data-osw-src`, and flipping this recompiles.
+  const storeShowElements = useWorkspaceStore(s => s.showElements);
+  const showElements = quick ? quickPanels.elements : storeShowElements;
+  // Subscribed, not read through `getState()`, because the Inspector's `Select element` button has
+  // to *look* armed: the flag is set from two controls in two components, so only a subscription
+  // re-renders this one when the other moves it.
+  const focusToolArmed = useWorkspaceStore(s => s.focusToolArmed);
+  // The Inspector's tab, held out here rather than inside the panel: the panel is only mounted
+  // while `showElements` is on, so anything that wants to open it *on a particular tab* has to be
+  // able to set the tab from outside — the panel's own state would not exist yet at that moment.
+  const [elementsTab, setElementsTab] = useState<ElementsTab>('tree');
+  // The toolbar's Replace dialog. Held here rather than in the preview because the write it performs
+  // needs the project and the focus context, neither of which the frame has.
+  const [imagePickerOpen, setImagePickerOpen] = useState(false);
+  // The toolbar's Text dialog, held here for the same reason.
+  const [textPopoverOpen, setTextPopoverOpen] = useState(false);
   const fullscreenPreview = useWorkspaceStore(s => s.fullscreenPreview);
   const panelReplacePreview = useWorkspaceStore(s => s.panelReplacePreview);
   const panelInsertPreview = useWorkspaceStore(s => s.panelInsertPreview);
@@ -222,7 +546,8 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   // Ref to imperatively reset panel sizes after reorder
   const panelGroupRef = useRef<import('react-resizable-panels').ImperativePanelGroupHandle | null>(null);
 
-  const panelOrder = useWorkspaceStore(s => s.panelOrder);
+  const storePanelOrder = useWorkspaceStore(s => s.panelOrder);
+  const panelOrder = quick ? QUICK_PANEL_ORDER : storePanelOrder;
   const draggingPanel = useWorkspaceStore(s => s.draggingPanel);
   const dropTarget = useWorkspaceStore(s => s.dropTarget);
 
@@ -242,18 +567,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
 
   const handlePanelDragEnd = useCallback(() => {
     if (draggingPanel && dropTarget !== null) {
-      // Capture current sizes keyed by panel identity before reordering
-      const visibleBefore = panelOrder.filter(k => {
-        if (k === 'chat') return showChat;
-        if (k === 'files') return showFiles;
-        if (k === 'editor') return showEditor;
-        if (k === 'console') return showConsole;
-        if (k === 'preview') return showPreview;
-        if (k === 'checkpoints') return showCheckpoints;
-        if (k === 'debug') return showDebugPanel;
-        if (k === 'skills') return showSkillsPanel;
-        return false;
-      });
+      // Capture current sizes keyed by panel identity before reordering. Derived from PANEL_MAP
+      // rather than a hardcoded key→flag chain: this list indexes the drop zones, so a panel
+      // missing from it silently shifts every drop target to the right of it.
+      const visibleBefore = visiblePanelKeys(useWorkspaceStore.getState(), panelOrder);
       const currentLayout = panelGroupRef.current?.getLayout() || [];
       const sizeByKey: Record<string, number> = {};
       visibleBefore.forEach((key, i) => {
@@ -297,7 +614,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     useWorkspaceStore.getState().endDrag();
     draggedPanelCenter.current = null;
     document.body.style.cursor = '';
-  }, [draggingPanel, dropTarget, panelOrder, showChat, showFiles, showEditor, showConsole, showPreview, showCheckpoints, showDebugPanel, showSkillsPanel]);
+  }, [draggingPanel, dropTarget, panelOrder]);
 
   // Document-level mouseup listener — ends drag whether inside or outside the container.
   // If mouseUp is inside the container, the container's own onMouseUp handles it (with drop logic).
@@ -376,13 +693,8 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       return;
     }
     store.setPanelInsertPreview(null);
-    for (let i = allPanels.length - 1; i >= 0; i--) {
-      if (allPanels[i].open && allPanels[i].key !== key) {
-        store.setPanelReplacePreview(allPanels[i].key);
-        return;
-      }
-    }
-    store.setPanelReplacePreview(null);
+    // Same picker togglePanel uses, so the highlighted panel is the one that will actually close.
+    store.setPanelReplacePreview(pickEvictionTarget(allPanels, key));
   }, []);
 
   const consoleBufferRef = useRef<{ level: string; text: string }[]>([]);
@@ -427,11 +739,15 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     useWorkspaceStore.getState().setActiveInterview(null);
   }, [project.id]);
   
-  const visiblePanelCount = [showChat, showFiles, showEditor, showConsole, showPreview, showCheckpoints, showDebugPanel, showSkillsPanel].filter(Boolean).length;
+  // Derived from PANEL_MAP for the same reason as visibleBefore above: a panel missing from this
+  // count sizes every rendered panel as if there were one fewer.
+  const storeVisiblePanelCount = useWorkspaceStore(s => visiblePanelKeys(s).length);
+  // Quick edit's pair is not in the store, so it is counted from the flags it actually renders.
+  const visiblePanelCount = quick ? Number(showChat) + Number(showPreview) + Number(showElements) : storeVisiblePanelCount;
   const baseSize = visiblePanelCount > 0 ? Math.floor(100 / visiblePanelCount) : 100;
 
   const getModelDisplayName = (modelId: string) => {
-    if (!modelId) return 'Select Model';
+    if (!modelId) return t('selectModel');
     const parts = modelId.split('/');
     const modelName = parts[parts.length - 1];
     return modelName
@@ -499,7 +815,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     return [
       'Focus context:',
       `- Target: ${descriptor}`,
-      `- DOM path: ${domPath}`,
+      `- DOM path: ${domPath}`, // i18n-ignore: part of the context block sent to the agent
       '- HTML snippet:',
       '```html',
       snippet,
@@ -518,7 +834,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       const block = getBlockById(placed.blockId);
       if (!block) return;
       lines.push(`[${index + 1}] ${block.name} (page: ${placed.page})`);
-      lines.push(`    Description: ${block.description}`);
+      lines.push(`    Description: ${block.description}`); // i18n-ignore: part of the context block sent to the agent
       if (placed.htmlContext) {
         const marker = `<!-- INSERT ${block.name} HERE -->`;
         const snippet = truncateHtmlAroundMarker(placed.htmlContext, marker, 1200);
@@ -527,20 +843,59 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
         lines.push(`    ${snippet}`);
         lines.push('    ```');
       } else {
-        lines.push(`    Position: insert ${placed.position} ${placed.domPath}`);
+        lines.push(`    Position: insert ${placed.position} ${placed.domPath}`); // i18n-ignore: part of the context block sent to the agent
       }
       lines.push('');
     });
     return lines.join('\n');
   }, [truncateHtmlAroundMarker]);
 
-  const handleFocusSelection = useCallback((selection: FocusContextPayload | null) => {
-    if (!selection) {
-      useWorkspaceStore.getState().setFocusContext(null);
-      lastFocusSignatureRef.current = null;
+  /**
+   * Apply the inclusion rule to a pending write of `next` over the current selection.
+   *
+   * Called *before* `setFocusContext`, because the decision reads the selection being replaced. One
+   * accessor rather than the rule spelled out at each of the four selection writers — the decision
+   * itself is `focusInclusionAfterWrite`, this is only the dispatch.
+   */
+  const carryFocusInclusion = useCallback((next: FocusContextPayload | null, surface: SelectionSurface) => {
+    const state = useWorkspaceStore.getState();
+    state.setFocusIncluded(focusInclusionAfterWrite(
+      state.focusContext,
+      next,
+      state.focusIncluded,
+      surface,
+      supportsDirectEditing(state.projectRuntime),
+    ));
+  }, []);
+
+  /** Clears both the selection and the inclusion flag together. */
+  const clearFocusSelection = useCallback((surface: SelectionSurface) => {
+    carryFocusInclusion(null, surface);
+    useWorkspaceStore.getState().setFocusContext(null);
+    lastFocusSignatureRef.current = null;
+    focusPathRef.current = null;
+  }, [carryFocusInclusion]);
+
+  /**
+   * Release the inclusion, and let the surface decide whether the selection goes with it.
+   *
+   * Shared by the composer chip's ✕ and the post-send cleanup, because they are the same event:
+   * the element's turn in the message is over.
+   */
+  const releaseFocusInclusion = useCallback((surface: SelectionSurface) => {
+    if (focusInclusionRelease(surface).clearSelection) {
+      clearFocusSelection(surface);
       return;
     }
-    const signature = `${selection.domPath || ''}::${selection.tagName || ''}::${selection.outerHTML ? selection.outerHTML.length : 0}`;
+    useWorkspaceStore.getState().setFocusIncluded(false);
+  }, [clearFocusSelection]);
+
+  const handleFocusSelection = useCallback((selection: FocusContextPayload | null, surface: SelectionSurface) => {
+    if (!selection) {
+      clearFocusSelection(surface);
+      return;
+    }
+    const signature = focusSignature(selection);
     const now = Date.now();
     if (lastFocusSignatureRef.current && lastFocusSignatureRef.current.signature === signature && (now - lastFocusSignatureRef.current.timestamp) < 400) {
       return;
@@ -549,12 +904,345 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       ...selection,
       timestamp: now
     };
+    carryFocusInclusion(selection, surface);
     useWorkspaceStore.getState().setFocusContext(nextTarget);
-    toast.info('Focus context set', {
-      description: describeFocusTarget(nextTarget)
-    });
     lastFocusSignatureRef.current = { signature, timestamp: now };
-  }, [describeFocusTarget]);
+    // Which page the selection was made on. `domPath` carries no page identity, so this is the only
+    // thing that stops a re-resolve after an in-preview navigation binding the selection to
+    // whatever element the same path happens to hit on the new page.
+    // Asked of the surface the selection was made on, which the caller states. The mobile tree
+    // can make selections now that the Inspector runs there, and the desktop instance's active
+    // path is not the one this selection belongs to.
+    const madeOn = surface === 'mobile' ? mobilePreviewRef.current : desktopPreviewRef.current;
+    focusPathRef.current = madeOn?.getActivePath?.() ?? null;
+  }, [carryFocusInclusion, clearFocusSelection]);
+
+  // One handler per mount, so the surface is stated in the JSX that already knows it rather than
+  // guessed at from a viewport. `onFocusSelection` takes a one-argument callback, so this is also
+  // the only place the extra argument can come from.
+  const handleDesktopFocusSelection = useCallback(
+    (selection: FocusContextPayload | null) => handleFocusSelection(selection, 'desktop'),
+    [handleFocusSelection]);
+  const handleMobileFocusSelection = useCallback(
+    (selection: FocusContextPayload | null) => handleFocusSelection(selection, 'mobile'),
+    [handleFocusSelection]);
+
+  /** A re-resolved selection, taken silently. Separate from the click path for dedup reasons. */
+  const handleSelectionResolved = useCallback((message: Extract<PreviewMessage, { type: 'selection-resolved' }>) => {
+    const payload = message.payload;
+    const now = Date.now();
+    if (!payload) {
+      // The element is gone — edited away, or the page changed under us. Keeping the old payload
+      // would send the agent the `outerHTML` of something that no longer exists.
+      clearFocusSelection('desktop');
+      return;
+    }
+    carryFocusInclusion(payload, 'desktop');
+    useWorkspaceStore.getState().setFocusContext({ ...payload, timestamp: now });
+    lastFocusSignatureRef.current = { signature: focusSignature(payload), timestamp: now };
+  }, [carryFocusInclusion, clearFocusSelection]);
+
+  // The Elements panel is a sibling of the preview in the panel map, so the frame's tree replies
+  // have to be lifted through here. Stable identities: `onTreeLevel`/`onTreeStale` sit in the
+  // preview's message-listener dependencies, and an inline arrow would tear that listener down and
+  // re-add it on every workspace render.
+  // Every one of these goes to the Inspector the viewport is showing: both trees can have one
+  // mounted, and a reply delivered to the hidden instance is a reply the person never sees.
+  const handleTreeLevel = useCallback((message: Extract<PreviewMessage, { type: 'tree-level' }>) => {
+    inspectorTargets().panel?.handleTreeLevel(message);
+  }, [inspectorTargets]);
+
+  const handleTreeLevels = useCallback((message: Extract<PreviewMessage, { type: 'tree-levels' }>) => {
+    inspectorTargets().panel?.handleTreeLevels(message);
+  }, [inspectorTargets]);
+
+  const handleTreeStale = useCallback(() => {
+    inspectorTargets().panel?.handleTreeStale();
+  }, [inspectorTargets]);
+
+  const handleStyleComputed = useCallback((message: Extract<PreviewMessage, { type: 'style-computed' }>) => {
+    inspectorTargets().panel?.handleStyleComputed(message);
+  }, [inspectorTargets]);
+
+  const handleStyleProbeResult = useCallback((message: Extract<PreviewMessage, { type: 'style-probe-result' }>) => {
+    inspectorTargets().panel?.handleStyleProbeResult(message);
+  }, [inspectorTargets]);
+
+  // Declared before `handleFrameReady`, which needs it: the frame-ready path is the one that asks
+  // the new document to resolve the selection again.
+  /**
+   * The preview the Inspector is looking at: the one the viewport is showing.
+   *
+   * Both trees are mounted at once, so "the preview" is ambiguous without this. Reading it through
+   * a function rather than choosing a ref object keeps the choice current at call time, which
+   * matters because a viewport can change under a mounted panel.
+   */
+  const sendToPreviewFrame = useCallback((message: PreviewHostMessage) => {
+    inspectorTargets().preview?.sendToFrame(message);
+  }, [inspectorTargets]);
+
+  const handleFrameReady = useCallback(() => {
+    const { panel, preview, surface } = inspectorTargets();
+    panel?.handleFrameReady();
+    // A recompile mints a new document, so the `nodeId` in the focus context is dead while the
+    // context itself survives — nothing clears it on frame-ready. `domPath` is the handle that
+    // outlives the document, and this turns it back into one the frame can be asked about. The
+    // decision, guard included, is `focusReloadAction`; this is only the dispatch.
+    const action = focusReloadAction(
+      useWorkspaceStore.getState().focusContext,
+      focusPathRef.current,
+      preview?.getActivePath?.() ?? null,
+    );
+    if (action.kind === 'none') return;
+    if (action.kind === 'clear') {
+      clearFocusSelection(surface);
+      return;
+    }
+    sendToPreviewFrame({ type: 'selection-resolve', domPath: action.domPath });
+  }, [sendToPreviewFrame, clearFocusSelection, inspectorTargets]);
+
+  /**
+   * A button on the preview toolbar was pressed.
+   *
+   * The decision is `applyToolbarAction`, which also performs the panel side effect; this is the
+   * dispatch for everything that needs React state or the frame.
+   */
+  /** Routes through handleSidebarHover so the dashed outline matches the panel togglePanel would close. */
+  const handleToolbarHover = useCallback((message: Extract<PreviewMessage, { type: 'toolbar-hover' }>) => {
+    handleSidebarHover(message.action === 'style' ? 'elements' : null);
+  }, [handleSidebarHover]);
+
+  const handleToolbarAction = useCallback((message: Extract<PreviewMessage, { type: 'toolbar-action' }>) => {
+    // Quick edit keeps its panel flags in local state, so the store's showElements/togglePanel
+    // would report and flip the wrong thing. What Style needs is "ensure the inspector is open",
+    // and togglePanel is only called when showElements is false -- so a layout that always reports
+    // closed, paired with a setter that opens rather than toggles, is both correct and immune to
+    // reading a stale flag out of this callback's closure.
+    const effect = applyToolbarAction(message.action, quick
+      ? { showElements: false, togglePanel: () => setQuickPanels((p) => ({ ...p, elements: true })) }
+      : useWorkspaceStore.getState());
+    // The toolbar is mounted against whichever preview is on screen, so the press is attributed
+    // to that surface.
+    const { surface } = inspectorTargets();
+    if (effect.tab) {
+      setElementsTab(effect.tab);
+      // Opening the Inspector is a panel flag, which on a phone is the active panel rather than
+      // one of a set shown side by side. Without this, Style opened a panel off screen.
+      if (surface === 'mobile') useWorkspaceStore.getState().setActiveMobilePanel('elements');
+    }
+    if (effect.replaceImage) setImagePickerOpen(true);
+    if (effect.editText) setTextPopoverOpen(true);
+    if (effect.clearSelection) {
+      clearFocusSelection(surface);
+      // The frame never decides a selection is over, so the toolbar outlives the tool that made it
+      // until this says otherwise.
+      sendToPreviewFrame({ type: 'selection-clear' });
+    }
+    if (effect.include) {
+      // The one place the flag is raised. Everything else either lowers it or, for a write naming
+      // the same element, carries it — see `focusInclusionAfterWrite`.
+      useWorkspaceStore.getState().setFocusIncluded(true);
+      // On a phone one panel is on screen at a time, so including an element and leaving the
+      // person on the preview hides the very thing they just added it to. Desktop shows the chat
+      // alongside and needs no move.
+      if (surface === 'mobile') useWorkspaceStore.getState().setActiveMobilePanel('chat');
+    }
+  }, [sendToPreviewFrame, clearFocusSelection, quick, inspectorTargets]);
+
+  const handleOpenPreviewPanel = useCallback(() => {
+    // Same split as the toolbar action: in quick edit the preview is a local flag, not the store's.
+    if (quick) {
+      setQuickPanels((p) => ({ ...p, preview: true }));
+      return;
+    }
+    if (!useWorkspaceStore.getState().showPreview) {
+      useWorkspaceStore.getState().togglePanel('preview');
+    }
+  }, [quick]);
+
+  /** Desktop only. Arms the preview's element picker from the Inspector's empty state. */
+  const handleArmFocusTool = useCallback(() => {
+    // The hover preview belongs to the gesture that is now over. Cleared before the panel work,
+    // because opening a panel is what decides the strip's contents.
+    handleSidebarHover(null);
+    const store = useWorkspaceStore.getState();
+    // Both halves of the hover feedback end with the press, whichever way the toggle went. The
+    // button clears them on the way in too; this is the guarantee that does not depend on it.
+    store.setFocusToolHinted(false);
+    const press = focusToolPress({ armed: store.focusToolArmed });
+    if (press.openPreview) handleOpenPreviewPanel();
+    store.setFocusToolArmed(press.armed);
+  }, [handleSidebarHover, handleOpenPreviewPanel]);
+
+  /** The pointer is on that button. See {@link previewHoverHighlight} for why this is two cases. */
+  const handleSelectElementHover = useCallback((hovering: boolean) => {
+    const store = useWorkspaceStore.getState();
+    // The preview *panel* highlight below says where the press sends you; this says which control in
+    // that panel it is about. One signal drives both, so the crosshair's tint cannot outlive the
+    // panel outline — and it is written before the switch, whose every case returns.
+    store.setFocusToolHinted(hovering);
+    switch (previewHoverHighlight({ hovering, previewOpen: store.showPreview })) {
+      case 'panel':
+        store.setPanelInsertPreview(null);
+        store.setPanelReplacePreview('preview');
+        return;
+      case 'route':
+        handleSidebarHover('preview');
+        return;
+      case 'clear':
+        handleSidebarHover(null);
+        return;
+    }
+  }, [handleSidebarHover]);
+
+  /** isGenerating injected because lib/direct-edit/ must not import lib/stores/. */
+  const applyStyle = useMemo(
+    () => buildApplyStyle(project.id, {
+      apply: applyStyleOverride,
+      isGenerating: () => useWorkspaceStore.getState().isProjectGenerating(project.id),
+    }),
+    [project.id],
+  );
+
+  /** Separate from applyStyle; different arguments and independently optional. */
+  const removeStyle = useMemo(
+    () => buildRemoveStyle(project.id, {
+      remove: removeStyleOverride,
+      isGenerating: () => useWorkspaceStore.getState().isProjectGenerating(project.id),
+    }),
+    [project.id],
+  );
+
+  /**
+   * What `/overrides.css` already declares for one element — the Styles tab's Reset, after a reload.
+   *
+   * Bound to the project like the two above, but with no generation gate: it reads a file and writes
+   * nothing, and the removal it enables is gated where the race actually is.
+   */
+  const readOverrides = useMemo(
+    () => (markerId: string) => readOverriddenProperties(project.id, markerId),
+    [project.id],
+  );
+
+  // Re-read on every file change: a token the agent just renamed must not go on being offered.
+  // Only while the panel is open — the read pulls every file's content out of storage, and the
+  // panel is closed by default, so nobody who is not using this pays for it.
+  const colorTokens = useProjectColorTokens(showElements ? project.id : null, refreshTrigger);
+
+  /**
+   * The bytes behind the selected image, for the Styles tab's CONTENT preview.
+   *
+   * Gated on the element actually being an image — `elementKind` is the same decision the toolbar's
+   * middle slot and the CONTENT section are built from — so a `<script src>` or an `<iframe src>`
+   * does not send the hook looking for a picture. Gated on the panel being open for the reason
+   * `colorTokens` is: this reads a file out of storage, and nobody who is not using the Inspector
+   * should pay for it.
+   */
+  const selectedImageSrc = focusContext && elementKind(focusContext) === 'image'
+    ? focusContext.attributes?.src
+    : undefined;
+  const selectedImageUrl = useSelectedImageUrl(
+    showElements ? project.id : null,
+    selectedImageSrc,
+    refreshTrigger,
+  );
+
+  /**
+   * The Styles tab's **Replace** control, opening the picker the toolbar's `Replace` already opens.
+   *
+   * The same `imagePickerOpen` state and the same `handleReplaceImage` write, deliberately: the
+   * picker resolves its target from `focusContext` at apply time, so one mount serves both entry
+   * points and there is no second dialog to keep in step.
+   */
+  const handleOpenImagePicker = useCallback(() => setImagePickerOpen(true), []);
+
+  const handleOpenStyleFile = useCallback(async (path: string) => {
+    try {
+      handleFileSelectRef.current?.(await vfs.readFile(project.id, path));
+    } catch {
+      toast.error(t('couldNotOpen', { path }));
+    }
+  }, [t, project.id]);
+
+  /**
+   * The Styles tab handing a message to the chat rather than starting a run.
+   *
+   * The panel knows a property did not take, not what the person wants instead, so the text lands
+   * in the composer for them to finish and send. The chat is brought into view with it: on a phone
+   * that means making it the active panel, and in quick edit opening the panel if it is closed.
+   */
+  const handleStyleAskAgent = useCallback((prompt: string) => {
+    const store = useWorkspaceStore.getState();
+    store.appendComposerDraft(prompt);
+    if (inspectorTargets().surface === 'mobile') {
+      store.setActiveMobilePanel('chat');
+      return;
+    }
+    if (quick) {
+      setQuickPanels((p) => ({ ...p, chat: true }));
+      return;
+    }
+    if (!store.showChat) store.togglePanel('chat');
+  }, [inspectorTargets, quick]);
+
+  /**
+   * The toolbar's **Replace** write, bound to this project.
+   *
+   * Reads the selection at call time rather than closing over it, for the same reason the style
+   * commit does: the dialog can outlive the click that opened it, and the write must be against the
+   * element it is about. A selection that has gone away between the press and the pick is reported
+   * as `unresolvable` — the picker's banner for "nothing to replace here" — rather than written
+   * against whatever is selected now.
+   *
+   * **Not silent.** This writes a source file, so every `data-osw-src` after the edit shifts and the
+   * recompile is what makes the preview and the toolbar agree with the file again. Nothing here asks
+   * for the toolbar back: it returns through the `selection-resolve` handshake on frame-ready.
+   */
+  const handleReplaceImage = useCallback(async (path: string, confirmedMultiInstance: boolean) => {
+    const focus = useWorkspaceStore.getState().focusContext;
+    if (!focus) return { ok: false, reason: 'unresolvable' as const, filesWritten: [] };
+    return applyImageSrc(project.id, toPreviewSelection(focus), path, {
+      confirmedMultiInstance,
+      isGenerating: () => useWorkspaceStore.getState().isProjectGenerating(project.id),
+    });
+  }, [project.id]);
+
+  /**
+   * What the selected element says, for the toolbar's **Text** popover.
+   *
+   * Read from source rather than taken off the selection payload: the payload carries the *rendered*
+   * text, and the rendered text is not what will be written. A run the template computes renders
+   * perfectly well and is refused — a verdict only the source can give.
+   */
+  const handleReadText = useCallback(async () => {
+    const focus = useWorkspaceStore.getState().focusContext;
+    if (!focus) return { ok: false as const, reason: 'unresolvable' as const };
+    return readSourceText(project.id, toPreviewSelection(focus));
+  }, [project.id]);
+
+  /**
+   * The toolbar's **Text** write, bound to this project.
+   *
+   * Reads the selection at call time rather than closing over it, for the same reason the Replace
+   * write does: the dialog can outlive the click that opened it, and the write must be against the
+   * element it is about.
+   *
+   * **Not silent.** This writes a source file, so every `data-osw-src` after the edit shifts and the
+   * recompile is what makes the preview and the toolbar agree with the file again. Nothing here asks
+   * for the toolbar back: it returns through the `selection-resolve` handshake on frame-ready.
+   */
+  const handleApplyText = useCallback(async (text: string, confirmedMultiInstance: boolean) => {
+    const focus = useWorkspaceStore.getState().focusContext;
+    if (!focus) return { ok: false, reason: 'unresolvable' as const, filesWritten: [] };
+    return applyText(project.id, toPreviewSelection(focus), text, {
+      confirmedMultiInstance,
+      isGenerating: () => useWorkspaceStore.getState().isProjectGenerating(project.id),
+    });
+  }, [project.id]);
+
+  const handleRefreshPreviewForStyles = useCallback(() => {
+    useWorkspaceStore.getState().bumpRefreshTrigger();
+  }, []);
 
   const handlePlacementToggle = useCallback(() => {
     useWorkspaceStore.getState().setPaletteOpen(!useWorkspaceStore.getState().paletteOpen);
@@ -582,9 +1270,17 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     useWorkspaceStore.setState({ placedBlocks: [] });
   }, [placedBlocks]);
 
+  /** The preview as it is, at a width a model can read, for the composer's Screenshot item. */
+  const handleCaptureContextScreenshot = useCallback(
+    () => previewRef.current?.captureScreenshot(false, { outputWidth: 1280 }) ?? Promise.resolve(null),
+    [],
+  );
+
   const handleClosePreview = useCallback(() => {
-    useWorkspaceStore.getState().togglePanel('preview');
-  }, []);
+    // Quick edit's panels are the workspace's own flags, not the store's.
+    if (quick) setQuickPanels((p) => ({ ...p, preview: false }));
+    else useWorkspaceStore.getState().togglePanel('preview');
+  }, [quick]);
 
   const handleEnterFullscreen = useCallback(() => {
     useWorkspaceStore.getState().setFullscreenPreview(true);
@@ -611,13 +1307,14 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       const proj = await vfs.getProject(project.id);
       proj.settings = { ...proj.settings, previewEntryPoint: path };
       await vfs.updateProject(proj);
+      vfs.scheduleAutoSync(proj.id);
       useWorkspaceStore.getState().updateProjectSettings({ previewEntryPoint: path });
-      toast.success(`Entry point set to ${path}`);
+      toast.success(t('entryPointSet', { path }));
     } catch (err) {
       logger.error('Failed to set entry point:', err);
-      toast.error('Failed to set entry point');
+      toast.error(t('setEntryPointFailed'));
     }
-  }, [project.id]);
+  }, [project.id, t]);
 
   const handleAddPromptFile = useCallback(async () => {
     try {
@@ -625,14 +1322,33 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       const runtime = projectRuntime || 'handlebars';
       await vfs.createFile(project.id, '/.PROMPT.md', getDomainPrompt(runtime));
       window.dispatchEvent(new CustomEvent('filesChanged', { detail: { projectId: project.id } }));
-      toast.success('.PROMPT.md added to project');
+      toast.success(t('promptFileAdded'));
     } catch (err) {
       logger.error('Failed to add .PROMPT.md:', err);
-      toast.error('Failed to add .PROMPT.md');
+      toast.error(t('promptFileAddFailed'));
     }
-  }, [project.id, projectRuntime]);
+  }, [project.id, projectRuntime, t]);
 
-  const focusPreviewSnippet = focusContext ? truncateHtmlSnippet(focusContext.outerHTML, 240) : '';
+  /**
+   * The selection *as the composer sees it* — the third read on the send path, and the one that is
+   * visible. Gated separately from `focusMessageContext` rather than through it, so that removing
+   * either gate leaves the other standing and the disagreement is a test failure rather than a
+   * silent leak past an empty-looking composer.
+   */
+  const includedFocus = focusIncluded ? focusContext : null;
+  const focusPreviewSnippet = includedFocus ? truncateHtmlSnippet(includedFocus.outerHTML, 240) : '';
+
+  /**
+   * The composer chip's ✕, once per mount.
+   *
+   * On desktop it is a retarget, not a deselect: the user is taking the element out of their
+   * message, not out of the Inspector, and clearing `focusContext` would take the toolbar and the
+   * Styles tab down with it. On mobile it clears the selection outright, which is both what it does
+   * today and the only coherent answer where selecting is the act of including — see
+   * `focusInclusionRelease`.
+   */
+  const handleDesktopClearFocus = useCallback(() => releaseFocusInclusion('desktop'), [releaseFocusInclusion]);
+  const handleMobileClearFocus = useCallback(() => releaseFocusInclusion('mobile'), [releaseFocusInclusion]);
 
   useEffect(() => {
     const dirty = saveManager.isDirty(project.id);
@@ -672,43 +1388,44 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
           }
         }
 
-        // Skip checkpoint restore if an orchestrator session is active
-        // (generation ran or is running while the workspace was unmounted)
-        if (!useWorkspaceStore.getState().isProjectGenerating(project.id)) {
-          await saveManager.syncProjectSaveState(project.id);
-          const savedCheckpointId = saveManager.getSavedCheckpointId(project.id);
-
-          if (savedCheckpointId) {
-            const exists = await checkpointManager.checkpointExists(savedCheckpointId);
-            if (exists) {
-              const restored = await saveManager.restoreLastSaved(project.id);
-              if (restored) {
-                if (!isMounted) return;
-                useWorkspaceStore.setState({ initialCheckpointId: savedCheckpointId });
-              }
-            } else {
-              // Stale reference — checkpoint was pruned or deleted
-              const proj = await vfs.getProject(project.id);
-              proj.lastSavedCheckpointId = null;
-              await vfs.updateProject(proj);
-            }
+        // Discard uses lastSavedCheckpointId. Do not restore files on open: that discarded
+        // unsaved work (and any server files just pulled) under a document-editor rule that
+        // fights two-store sync.
+        await saveManager.syncProjectSaveState(project.id);
+        const savedCheckpointId = saveManager.getSavedCheckpointId(project.id);
+        if (savedCheckpointId) {
+          const exists = await checkpointManager.checkpointExists(savedCheckpointId);
+          if (exists) {
+            useWorkspaceStore.setState({ initialCheckpointId: savedCheckpointId });
+          } else {
+            // Stale reference — checkpoint was pruned or deleted.
+            // preserveUpdatedAt: checkpoint bookkeeping is local-only and is not pushed, so
+            // bumping updatedAt would leave the project permanently reading as "Local newer".
+            const proj = await vfs.getProject(project.id);
+            proj.lastSavedCheckpointId = null;
+            await vfs.updateProject(proj, { preserveUpdatedAt: true });
           }
-
-          if (!isMounted) return;
         }
+
+        if (!isMounted) return;
 
         const latestProject = await vfs.getProject(project.id);
         if (!isMounted) return;
         useWorkspaceStore.getState().initProject(latestProject);
+        const savedAt = latestProject.lastSavedAt ? new Date(latestProject.lastSavedAt).getTime() : NaN;
+        const syncedAt = latestProject.lastSyncedAt ? new Date(latestProject.lastSyncedAt).getTime() : NaN;
+        const updatedAt = latestProject.updatedAt ? new Date(latestProject.updatedAt).getTime() : NaN;
+        const baseline = Number.isFinite(savedAt) ? savedAt : syncedAt;
+        if (Number.isFinite(baseline) && Number.isFinite(updatedAt) && updatedAt > baseline) {
+          saveManager.markDirty(project.id);
+        }
         if (saveManager.isDirty(project.id)) useWorkspaceStore.getState().markDirty();
 
-        // Ensure a starting-point checkpoint exists so the user can always roll back
+        // Ensure a starting-point checkpoint exists so the user can always roll back.
         if (!latestProject.lastSavedCheckpointId) {
           try {
-            const cp = await checkpointManager.createCheckpoint(project.id, 'Project opened', { kind: 'auto' });
-            latestProject.lastSavedCheckpointId = cp.id;
-            await vfs.updateProject(latestProject);
-            useWorkspaceStore.setState({ initialCheckpointId: cp.id });
+            const checkpointId = await createOpenCheckpoint(project.id);
+            useWorkspaceStore.setState({ initialCheckpointId: checkpointId });
           } catch { /* non-fatal */ }
         }
         // Initialize mode from localStorage (migrating the legacy chat-mode key)
@@ -838,7 +1555,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
         if (event.checkpointId) {
           await addDebugEvent('checkpoint_created', {
             checkpointId: event.checkpointId,
-            description: `Tour checkpoint: ${event.content.substring(0, 60)}`
+            description: `Tour checkpoint: ${event.content.substring(0, 60)}` // i18n-ignore: the guided tour, deferred
           });
         }
       } else if (event.role === 'tool') {
@@ -940,8 +1657,9 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       }
       useWorkspaceStore.getState().resetLayout();
 
-      // Flush any pending sync for this project before leaving
-      vfs.flushSyncTimeout(projectId);
+      // Cleanup cannot be async. Flush buffers then the pending sync, same fire-and-forget
+      // as the previous flushSyncTimeout-only path.
+      void flushEditorToVfs().then(() => vfs.flushSyncTimeout(projectId));
 
       // Unmount backend context when leaving workspace
       vfs.unmountBackendContext();
@@ -987,6 +1705,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     useWorkspaceStore.getState().updateProjectSettings({
       runtime: updated.settings?.runtime,
       previewEntryPoint: updated.settings?.previewEntryPoint,
+      promptSuggestions: updated.settings?.promptSuggestions ?? [],
     });
   }, []);
 
@@ -1012,6 +1731,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       }
     }
   }, []);
+  handleFileSelectRef.current = handleFileSelect;
 
   const handleFilesChange = useCallback(() => {
     useWorkspaceStore.getState().bumpRefreshTrigger();
@@ -1024,33 +1744,24 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
 
     useWorkspaceStore.setState({ saveInProgress: true });
     try {
+      await flushEditorToVfs();
       const checkpoint = await saveManager.save(project.id);
       const latestProject = await vfs.getProject(project.id);
 
-      useWorkspaceStore.setState({ lastSavedAt: latestProject.lastSavedAt ?? new Date(checkpoint.timestamp) });
+      useWorkspaceStore.setState({
+        lastSavedAt: latestProject.lastSavedAt ?? new Date(checkpoint.timestamp),
+        initialCheckpointId: checkpoint.id,
+      });
       useWorkspaceStore.getState().incrementCheckpointRefresh();
-      toast.success('Project saved');
+      toast.success(t('projectSaved'));
     } catch (error) {
       logger.error('Failed to save project', error);
-      toast.error('Failed to save project');
+      toast.error(t('saveProjectFailed'));
     } finally {
       useWorkspaceStore.setState({ saveInProgress: false });
     }
 
-  }, [project.id]);
-
-  const handleCaptureScreenshot = useCallback(async (screenshot: string) => {
-    try {
-      const proj = await vfs.getProject(project.id);
-      proj.previewImage = screenshot;
-      proj.previewUpdatedAt = new Date();
-      await vfs.updateProject(proj);
-      toast.success('Thumbnail updated');
-    } catch (err) {
-      logger.error('Failed to save screenshot:', err);
-      toast.error('Failed to save thumbnail');
-    }
-  }, [project.id]);
+  }, [project.id, t]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -1078,40 +1789,90 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleSave]);
 
+  // The /.server/ mount is built from the backend records as they were when the project opened,
+  // so a restore that rewrote those records leaves it describing the wrong ones to the AI and the
+  // file tree. Returns early in browser mode, where nothing is mounted.
+  const remountBackendContext = useCallback(async () => {
+    if (process.env.NEXT_PUBLIC_SERVER_MODE !== 'true' || !backendEnabled) return;
+    await vfs.mountProjectBackendContext(project.id);
+    useWorkspaceStore.getState().bumpRefreshTrigger();
+  }, [backendEnabled, project.id]);
+
+  /**
+   * Run a restore, first confirming any stored secret value it would cost. A checkpoint holds a
+   * secret's name and not its value, so a restore can leave a secret empty or remove it outright;
+   * nothing else a restore does is unrecoverable, and every other case goes straight through.
+   */
+  const runRestore = useCallback(async (
+    checkpointId: string,
+    description: string | undefined,
+    restore: () => Promise<void>
+  ) => {
+    const preview = await checkpointManager.previewRestore(checkpointId);
+    if (!preview || isEmptyPreview(preview)) {
+      await restore();
+      return;
+    }
+    setPendingRestore({ preview, description, restore });
+  }, []);
+
+  /**
+   * Refuse anything that rewinds the project while a run is working on it.
+   *
+   * Restore and Retry roll files back, and Retry also truncates the conversation, both before the
+   * generation they end with is attempted. That generation is refused while a task is live, which
+   * would leave the rollback standing on its own: files and history rewound, no new run, and the
+   * original still going and about to write over what was just undone.
+   */
+  const refuseWhileGenerating = useCallback(() => {
+    if (!useWorkspaceStore.getState().isProjectGenerating(project.id)) return false;
+    toast.info(translator()(PROJECT_BUSY_NOTICE));
+    return true;
+  }, [project.id]);
+
   const handleRestoreCheckpoint = useCallback(async (checkpointId: string, description?: string, options?: { isDiscard?: boolean }) => {
+    if (refuseWhileGenerating()) return;
     try {
-      // First check if checkpoint exists
-      const exists = await checkpointManager.checkpointExists(checkpointId);
+      const targetId = options?.isDiscard
+        ? (saveManager.getSavedCheckpointId(project.id) ?? checkpointId)
+        : checkpointId;
+      const exists = await checkpointManager.checkpointExists(targetId);
       if (!exists) {
-        toast.error('Checkpoint no longer exists - it may have been cleaned up');
-        logger.warn(`[Workspace] Checkpoint ${checkpointId} no longer exists`);
+        toast.error(t('checkpointGone'));
+        logger.warn(`[Workspace] Checkpoint ${targetId} no longer exists`);
         return;
       }
 
-      const success = await saveManager.runWithSuppressedDirty(project.id, () =>
-        checkpointManager.restoreCheckpoint(checkpointId)
-      );
-      if (success) {
-        toast.success(`Restored to: ${description || 'checkpoint'}`);
-        track(options?.isDiscard ? 'changes_discarded' : 'checkpoint_restore');
-        handleFilesChange();
+      await runRestore(targetId, description, async () => {
+        const success = options?.isDiscard
+          ? await saveManager.restoreLastSaved(project.id)
+          : await saveManager.runWithSuppressedDirty(project.id, () =>
+              checkpointManager.restoreCheckpoint(targetId)
+            );
+        if (success) {
+          setUndoCursor(checkpointId);
+          await remountBackendContext();
+          toast.success(t('restoredTo', { description: description || t('checkpointFallback') }));
+          track(options?.isDiscard ? 'changes_discarded' : 'checkpoint_restore');
+          handleFilesChange();
 
-        const savedId = saveManager.getSavedCheckpointId(project.id);
-        if (savedId && savedId === checkpointId) {
-          saveManager.markClean(project.id);
-          const latestProject = await vfs.getProject(project.id);
-          useWorkspaceStore.setState({ lastSavedAt: latestProject.lastSavedAt ?? null });
+          const savedId = saveManager.getSavedCheckpointId(project.id);
+          if (savedId && savedId === targetId) {
+            saveManager.markClean(project.id);
+            const latestProject = await vfs.getProject(project.id);
+            useWorkspaceStore.setState({ lastSavedAt: latestProject.lastSavedAt ?? null });
+          } else {
+            saveManager.markDirty(project.id);
+          }
         } else {
-          saveManager.markDirty(project.id);
+          toast.error(t('restoreCheckpointFailed'));
         }
-      } else {
-        toast.error('Failed to restore checkpoint');
-      }
+      });
     } catch (error) {
       logger.error('Error restoring checkpoint:', error);
-      toast.error('Failed to restore checkpoint');
+      toast.error(t('restoreCheckpointFailed'));
     }
-  }, [handleFilesChange, project.id]);
+  }, [handleFilesChange, project.id, remountBackendContext, runRestore, refuseWhileGenerating, t]);
 
   const handleScrollToCheckpoint = useCallback((checkpointId: string) => {
     if (!useWorkspaceStore.getState().showChat) useWorkspaceStore.getState().togglePanel('chat');
@@ -1126,11 +1887,12 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
   }, []);
 
   const handleRetry = useCallback(async (checkpointId: string) => {
+    if (refuseWhileGenerating()) return;
     try {
       // First check if checkpoint exists
       const exists = await checkpointManager.checkpointExists(checkpointId);
       if (!exists) {
-        toast.error('Checkpoint no longer exists - cannot retry');
+        toast.error(t('checkpointGoneRetry'));
         logger.warn(`[Workspace] Checkpoint ${checkpointId} no longer exists`);
         return;
       }
@@ -1154,7 +1916,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       }
 
       if (!userMessageContent) {
-        toast.error('Cannot find original user message to retry');
+        toast.error(t('noOriginalMessage'));
         logger.warn('[Workspace] No user message found before checkpoint');
         return;
       }
@@ -1171,66 +1933,73 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       }
 
       if (userMessageIndex === -1) {
-        toast.error('Cannot find user message event to truncate');
+        toast.error(t('noMessageEvent'));
         logger.warn('[Workspace] User message event not found in debug events');
         return;
       }
 
       // Restore the checkpoint
-      const success = await saveManager.runWithSuppressedDirty(project.id, () =>
-        checkpointManager.restoreCheckpoint(checkpointId)
-      );
-      if (!success) {
-        toast.error('Failed to restore checkpoint');
-        return;
-      }
+      await runRestore(checkpointId, undefined, async () => {
+        const success = await saveManager.runWithSuppressedDirty(project.id, () =>
+          checkpointManager.restoreCheckpoint(checkpointId)
+        );
+        if (!success) {
+          toast.error(t('restoreCheckpointFailed'));
+          return;
+        }
+        await remountBackendContext();
 
-      const savedId = saveManager.getSavedCheckpointId(project.id);
-      if (savedId && savedId === checkpointId) {
-        saveManager.markClean(project.id);
-        const latestProject = await vfs.getProject(project.id);
-        useWorkspaceStore.setState({ lastSavedAt: latestProject.lastSavedAt ?? null });
-      } else {
-        saveManager.markDirty(project.id);
-      }
+        const savedId = saveManager.getSavedCheckpointId(project.id);
+        if (savedId && savedId === checkpointId) {
+          saveManager.markClean(project.id);
+          const latestProject = await vfs.getProject(project.id);
+          useWorkspaceStore.setState({ lastSavedAt: latestProject.lastSavedAt ?? null });
+        } else {
+          saveManager.markDirty(project.id);
+        }
 
-      // Truncate debug events to remove the user message and all subsequent events
-      // The user message will be re-added by the orchestrator when generation runs
-      const truncatedEvents = debugEvents.slice(0, userMessageIndex);
-      useWorkspaceStore.setState({ debugEvents: truncatedEvents });
-      useWorkspaceStore.getState().resetOrchestrator();
-      await debugEventsState.truncateEvents(project.id, truncatedEvents);
+        // Truncate debug events to remove the user message and all subsequent events
+        // The user message will be re-added by the orchestrator when generation runs
+        const truncatedEvents = debugEvents.slice(0, userMessageIndex);
+        useWorkspaceStore.setState({ debugEvents: truncatedEvents });
+        useWorkspaceStore.getState().resetOrchestrator();
+        await debugEventsState.truncateEvents(project.id, truncatedEvents);
 
-      toast.success('Restored checkpoint and retrying...');
-      handleFilesChange();
+        toast.success(t('restoringAndRetrying'));
+        handleFilesChange();
 
-      // Retry generation with the original user message.
-      // Use setTimeout so handleGenerate (declared below) is available.
-      setTimeout(() => handleGenerateRef.current?.(userMessageContent), 0);
-
+        // Retry generation with the original user message.
+        // Use setTimeout so handleGenerate (declared below) is available.
+        setTimeout(() => handleGenerateRef.current?.(userMessageContent), 0);
+      });
     } catch (error) {
       logger.error('Error during retry:', error);
-      toast.error('Failed to retry');
+      toast.error(t('retryFailed'));
     }
-  }, [handleFilesChange, project.id, debugEvents]);
+  }, [handleFilesChange, project.id, debugEvents, remountBackendContext, runRestore, refuseWhileGenerating, t]);
 
   const storeStartGeneration = useWorkspaceStore(s => s.startGeneration);
 
-  const handleGenerate = useCallback(async (promptText?: string, images?: PendingImage[], audio?: PendingAudio[], files?: PendingFile[]) => {
+  const handleGenerate = useCallback(async (promptText?: string, images?: PendingImage[], audio?: PendingAudio[], files?: PendingFile[], surface: SelectionSurface = 'desktop') => {
     // Clear runtime errors
     useWorkspaceStore.getState().setRuntimeErrors([]);
 
     let messageContent = (promptText ?? '').trim();
     const contextParts: string[] = [];
-    if (focusContext) contextParts.push(formatFocusContextBlock(focusContext));
+    // Both of the send path's reads of the selection, from one gate. `generationFocus` reaches the
+    // sent message's context card *and* `/api/server-generate` (`orchestrator.ts`, `uiMeta` and
+    // `executeOptions`), so ungating either read here puts an element the user only *selected* in
+    // front of the agent.
+    const included = focusMessageContext(focusContext, focusIncluded, formatFocusContextBlock);
+    if (included.promptBlock) contextParts.push(included.promptBlock);
     if (placedBlocks.length > 0) contextParts.push(formatPlacedBlocksContext(placedBlocks));
     if (contextParts.length > 0) messageContent = contextParts.join('\n\n') + '\n\n' + messageContent;
 
-    await storeStartGeneration(messageContent, images, {
+    const started = await storeStartGeneration(messageContent, images, {
       mode,
       chatMode: mode === 'chat',
       projectId: project.id,
-      focusContext,
+      focusContext: included.generationFocus,
       placedBlocks,
       isTourLockingInput,
       displayPrompt: (promptText ?? '').trim(),
@@ -1241,17 +2010,42 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       files,
     });
 
-    // Post-generation UI cleanup
+    // Nothing was sent: the project was already busy, or there is no model or key configured. The
+    // request is still in the composer, so spending the inclusion and dropping the attachments and
+    // placed blocks here would throw away the context for a message the person still has to send.
+    if (!started) return;
+
+    // Post-generation UI cleanup.
+    //
+    // The inclusion is spent either way; whether the *selection* goes with it is the surface's call
+    // (`focusInclusionRelease`). On desktop it stays — the toolbar is still anchored to that element
+    // and the Styles tab is still showing it, and both would go dark on every send if this cleared
+    // `focusContext` the way it used to. On mobile it goes, exactly as it does today.
     handleFilesChange();
-    if (focusContext) useWorkspaceStore.getState().setFocusContext(null);
+    releaseFocusInclusion(surface);
     if (placedBlocks.length > 0) {
       placedBlocks.forEach(b => previewRef.current?.removePlaceholder(b.placementId));
       useWorkspaceStore.setState({ placedBlocks: [] });
     }
-  }, [storeStartGeneration, mode, activeInterview, project.id, focusContext, placedBlocks, isTourLockingInput, handleFilesChange, formatFocusContextBlock, formatPlacedBlocksContext]);
+  }, [storeStartGeneration, mode, activeInterview, project.id, focusContext, focusIncluded, placedBlocks, isTourLockingInput, handleFilesChange, formatFocusContextBlock, formatPlacedBlocksContext, releaseFocusInclusion]);
+
+  /**
+   * The mobile composer's send.
+   *
+   * The surface cannot be defaulted here the way it is for every other caller: `handleGenerate` is
+   * shared by both mounts, the runtime-error shelf and the guided tour, and only the JSX knows
+   * which composer the user pressed.
+   */
+  const handleMobileGenerate = useCallback(
+    (promptText?: string, images?: PendingImage[], audio?: PendingAudio[], files?: PendingFile[]) =>
+      handleGenerate(promptText, images, audio, files, 'mobile'),
+    [handleGenerate]);
 
   const handleStartInterview = useCallback(async (template: InterviewTemplate) => {
     if (!project.id) return;
+    // Ahead of clearChat: an interview starts from an empty conversation, so the wipe happens
+    // before the start and a refused start would have destroyed the transcript for nothing.
+    if (refuseWhileGenerating()) return;
     track('interview_started', { template: bucketInterviewTemplateId(template.id) });
     // Start fresh: an interview should not append onto a prior conversation.
     await useWorkspaceStore.getState().clearChat(project.id);
@@ -1261,10 +2055,13 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       projectId: project.id,
       templateId: template.id,
     });
-  }, [project.id, storeSetActiveInterview, storeStartGeneration]);
+  }, [project.id, storeSetActiveInterview, storeStartGeneration, refuseWhileGenerating]);
 
   const handleHandoff = useCallback(async (handoff: InterviewHandoff) => {
     if (!project.id) return;
+    // Same wipe, same ordering. The button is already disabled while generating; this is the
+    // guarantee that does not depend on the button.
+    if (refuseWhileGenerating()) return;
     track('handoff_used', { mode: handoff.mode });
     // End the interview and start the follow-up task fresh in its target mode.
     storeSetActiveInterview(null);
@@ -1275,20 +2072,17 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       chatMode: handoff.mode === 'chat',
       projectId: project.id,
     });
-  }, [project.id, storeSetActiveInterview, storeSetMode, storeStartGeneration]);
+  }, [project.id, storeSetActiveInterview, storeSetMode, storeStartGeneration, refuseWhileGenerating]);
 
   handleGenerateRef.current = handleGenerate;
 
   const stopGeneration = useWorkspaceStore(s => s.stopGeneration);
-  const continueGeneration = useWorkspaceStore(s => s.continueGeneration);
 
   const handleStop = useCallback(() => {
     stopGeneration();
   }, [stopGeneration]);
 
-  const handleContinue = useCallback(() => {
-    continueGeneration();
-  }, [continueGeneration]);
+  const handleContinue = useMemo(() => continueHandler(handleGenerate), [handleGenerate]);
 
   const handleSendRuntimeErrors = useCallback(() => {
     const storeErrors = useWorkspaceStore.getState().runtimeErrors;
@@ -1304,42 +2098,91 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
     useWorkspaceStore.getState().setRuntimeErrors([]);
   }, []);
 
+  /**
+   * Undo and redo walk the project's checkpoints, oldest first.
+   *
+   * The list is re-read whenever a checkpoint lands, and the cursor goes back to the newest at the
+   * same moment, because a new checkpoint after an undo is a new branch: there is nothing to redo
+   * into any more. Restoring anything, from here or the thread, moves the cursor to it.
+   */
+  const latestCheckpointEventId = useMemo(() => {
+    for (let i = debugEvents.length - 1; i >= 0; i--) {
+      if (debugEvents[i].event === 'checkpoint_created') return debugEvents[i].id;
+    }
+    return null;
+  }, [debugEvents]);
+  useEffect(() => {
+    let cancelled = false;
+    setUndoCursor(null);
+    checkpointManager.getCheckpoints(project.id).then((list) => {
+      // getCheckpoints is newest first.
+      if (!cancelled) setCheckpointIds(list.map((c) => c.id).reverse());
+    }).catch(() => { /* a failed read leaves undo where it was */ });
+    return () => { cancelled = true; };
+  }, [project.id, latestCheckpointEventId]);
+  const undoTargetId = undoTarget(checkpointIds, undoCursor);
+  const redoTargetId = redoTarget(checkpointIds, undoCursor);
+  const handleUndo = useCallback(() => {
+    if (undoTargetId) void handleRestoreCheckpoint(undoTargetId, 'the previous change');
+  }, [undoTargetId, handleRestoreCheckpoint]);
+  const handleRedo = useCallback(() => {
+    if (redoTargetId) void handleRestoreCheckpoint(redoTargetId, 'the change after');
+  }, [redoTargetId, handleRestoreCheckpoint]);
+
   const headerActions: HeaderAction[] = [
     {
       id: 'back',
-      label: 'Back to projects',
+      label: backLabel ?? t('backToProjects'),
       icon: ArrowLeft,
       onClick: guardedBack,
       variant: 'outline'
     }
   ];
 
+  if (quick) {
+    headerActions.push(
+      { id: 'undo', label: tc('actions.undo'), icon: Undo2, onClick: handleUndo, variant: 'outline', disabled: !undoTargetId || generating },
+      { id: 'redo', label: tc('actions.redo'), icon: Redo2, onClick: handleRedo, variant: 'outline', disabled: !redoTargetId || generating },
+    );
+  }
+
   headerActions.push({
     id: 'save',
-    label: saveInProgress ? 'Saving…' : isDirty ? 'Save' : 'Saved',
+    label: saveInProgress ? t('saving') : isDirty ? tc('actions.save') : t('saved'),
     icon: Save,
     onClick: handleSave,
     variant: isDirty ? 'default' : 'outline',
     disabled: !isDirty || saveInProgress
   });
 
-  if (initialCheckpointId) {
+  const discardCheckpointId = saveManager.getSavedCheckpointId(project.id) ?? initialCheckpointId;
+
+  if (discardCheckpointId && quick) {
+    headerActions.push({
+      id: 'discard',
+      label: t('discardChanges'),
+      icon: RotateCcw,
+      onClick: () => handleRestoreCheckpoint(discardCheckpointId, t('lastSavedState'), { isDiscard: true }),
+      variant: 'outline',
+      disabled: saveInProgress || !isDirty,
+    });
+  } else if (discardCheckpointId) {
     const discardDisabled = saveInProgress || !isDirty;
     headerActions.push({
       id: 'discard',
-      label: 'Discard Changes',
+      label: t('discardChanges'),
       onClick: () => {},
       content: (
         <div className="flex items-center" data-tour-id="discard-changes-button">
           <Button
             variant="outline"
             size="sm"
-            onClick={() => handleRestoreCheckpoint(initialCheckpointId, 'Last saved state', { isDiscard: true })}
+            onClick={() => handleRestoreCheckpoint(discardCheckpointId, t('lastSavedState'), { isDiscard: true })}
             disabled={discardDisabled}
             className="rounded-r-none border-r-0"
           >
             <RotateCcw className="h-4 w-4 mr-2" />
-            Discard Changes
+            {t('discardChanges')}
           </Button>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1360,7 +2203,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 }}
                 disabled={saveInProgress}
                 className="rounded-l-none px-2 group/chev"
-                aria-label={showCheckpoints ? 'Close checkpoints panel' : 'Open checkpoints panel'}
+                aria-label={showCheckpoints ? t('closeCheckpointsPanel') : t('openCheckpointsPanel')}
               >
                 {showCheckpoints
                   ? <ChevronUp className="h-4 w-4 transition-transform group-hover/chev:-translate-y-0.5" />
@@ -1368,7 +2211,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom">
-              {showCheckpoints ? 'Close checkpoints' : 'All checkpoints'}
+              {showCheckpoints ? t('closeCheckpoints') : t('allCheckpoints')}
             </TooltipContent>
           </Tooltip>
         </div>
@@ -1397,10 +2240,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
         size="sm"
         className="h-8 px-3 flex items-center gap-2"
         onClick={() => setPublishOpen(true)}
-        title="Deploy this project"
+        title={t('deployTooltip')}
       >
         <Upload className="h-4 w-4" />
-        <span className="text-sm hidden lg:inline">Deploy</span>
+        <span className="text-sm hidden lg:inline">{t('deploy')}</span>
       </Button>
 
       {/* Settings — cost + all settings (app + project) in one modal */}
@@ -1409,10 +2252,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
         size="sm"
         className="h-8 px-3 flex items-center gap-2"
         onClick={() => useWorkspaceStore.getState().setShowProjectSettingsModal(true)}
-        title="Settings"
+        title={tc('terms.settings')}
       >
         {shouldShowCosts && (
-          <span className="text-sm font-medium">${projectCost.toFixed(3)}</span>
+          <span className="text-sm font-medium">{number(projectCost, { style: 'currency', currency: 'USD', minimumFractionDigits: 3, maximumFractionDigits: 3 })}</span>
         )}
         <Settings className="h-4 w-4" />
       </Button>
@@ -1424,7 +2267,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
       {shouldShowCosts && (
         <div className="pb-2 border-b border-border/50">
           <span className="text-sm font-medium">
-            Project cost: ${projectCost.toFixed(projectCost >= 10 ? 2 : 3)}
+            {t('projectCost', { cost: number(projectCost, { style: 'currency', currency: 'USD', maximumFractionDigits: projectCost >= 10 ? 2 : 3, minimumFractionDigits: projectCost >= 10 ? 2 : 3 }) })}
           </span>
         </div>
       )}
@@ -1435,23 +2278,51 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
         onClick={() => useWorkspaceStore.getState().setShowProjectSettingsModal(true)}
       >
         <Settings className="h-4 w-4 mr-2" />
-        Settings
+        {tc('terms.settings')}
       </Button>
     </div>
   );
 
+  // Quick edit's derived state. Declared here rather than inside the branch below, so these hooks
+  // run on every render whichever surface is showing. The starters are not among them: passing
+  // `simpleThread` is what puts ChatPanel in simple mode, and it picks QUICK_EDIT_PILLS and scopes
+  // them to the previewed page itself.
+  const quickRuns = useMemo(() => (quick ? splitRuns(debugEvents) : []), [quick, debugEvents]);
+
+  const quickThread = quick ? (
+    <SimpleThread
+      runs={quickRuns}
+      generating={generating}
+      isDirty={isDirty}
+      onRestore={(id) => { void handleRestoreCheckpoint(id, 'an earlier change'); }}
+      onUndoLatest={undoTargetId ? handleUndo : null}
+      onRedoLatest={redoTargetId ? handleRedo : null}
+      onSave={() => { void handleSave(); }}
+      onAllow={(gateKey, label) => {
+        // Mirrors the transcript's Allow: the capability is persisted so the run, and later ones,
+        // proceed without asking again, and the task restarts from history.
+        track('approval_response', { via: 'quick', decision: 'allow', gate: gateKey });
+        configManager.setPermissionOverride(gateKey, 'allow');
+        void handleGenerate(`Approved ${label}. Continue the task.`); // i18n-ignore: sent to the agent as the user's message; English by decision
+      }}
+      onDeny={(label) => {
+        track('approval_response', { via: 'quick', decision: 'deny' });
+        void handleGenerate(`I declined ${label}. Continue without it.`); // i18n-ignore: sent to the agent as the user's message; English by decision
+      }}
+    />
+  ) : undefined;
   return (
     <TooltipProvider>
       <div className="h-[100dvh] flex flex-col">
         {/* Header */}
         <AppHeader
           leftText={project.name}
-          leftSubtext={{ chat: 'Chat', files: 'Files', editor: 'Editor', preview: 'Preview', checkpoints: 'Checkpoints', console: 'Console', skills: 'Skills', debug: 'Debug' }[activeMobilePanel]}
+          leftSubtext={quick ? undefined : { chat: tc('terms.chat'), files: t('tabs.filesShort'), editor: t('tabs.editorShort'), preview: t('tabs.preview'), elements: t('tabs.inspector'), checkpoints: t('tabs.checkpoints'), console: t('tabs.console'), skills: tc('terms.skills'), debug: t('tabs.debugShort') }[activeMobilePanel]}
           onLogoClick={guardedBack}
           actions={headerActions}
-          mobileMenuContent={mobileMenuContent}
-          desktopOnlyContent={desktopHeaderContent}
-          mobileVisibleActions={isDirty ? ['save'] : []}
+          mobileMenuContent={quick ? undefined : mobileMenuContent}
+          desktopOnlyContent={quick ? undefined : desktopHeaderContent}
+          mobileVisibleActions={quick || isDirty ? ['save'] : []}
         />
 
         <DeployDialog
@@ -1460,10 +2331,77 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
           onOpenChange={setPublishOpen}
         />
 
+        <ImagePicker
+          open={imagePickerOpen}
+          projectId={project.id}
+          currentSrc={focusContext?.attributes?.src}
+          onOpenChange={setImagePickerOpen}
+          onApply={handleReplaceImage}
+          onAskAgent={handleStyleAskAgent}
+        />
+
+        <TextPopover
+          open={textPopoverOpen}
+          onOpenChange={setTextPopoverOpen}
+          onRead={handleReadText}
+          onApply={handleApplyText}
+          onAskAgent={handleStyleAskAgent}
+        />
+
+        <RestoreSecretsDialog
+          open={pendingRestore !== null}
+          description={pendingRestore?.description}
+          preview={pendingRestore?.preview ?? null}
+          onCancel={() => setPendingRestore(null)}
+          onConfirm={() => {
+            const pending = pendingRestore;
+            setPendingRestore(null);
+            pending?.restore().catch(error => {
+              logger.error('Error restoring checkpoint:', error);
+              toast.error(t('restoreCheckpointFailed'));
+            });
+          }}
+        />
+
         {/* Desktop Workspace */}
         <div className="hidden md:flex flex-1 overflow-hidden bg-background">
-          {/* Left sidebar for panel toggles */}
-          <div className="w-10 bg-muted/70 border-r border-border flex flex-col items-center py-3 gap-1.5">
+          {/* Left sidebar for panel toggles. Quick edit has the same rail with only its two panels. */}
+          {quick && (
+            <div className="w-10 bg-muted/70 border-r border-border flex flex-col items-center py-3 gap-1.5">
+              {([
+                { key: 'chat', label: tc('terms.chat'), Icon: MessageSquare, on: showChat, token: 'assistant' },
+                { key: 'preview', label: tp('livePreview'), Icon: Eye, on: showPreview, token: 'preview' },
+                { key: 'elements', label: t('tabs.inspector'), Icon: ListTree, on: showElements, token: 'elements' },
+              ] as const).map(({ key, label, Icon, on, token }) => (
+                <Tooltip key={key}>
+                  <TooltipTrigger asChild>
+                    <button
+                      className={`h-6 w-6 px-1 rounded-sm flex items-center justify-center transition-all ${
+                        on ? 'shadow-sm' : 'bg-transparent text-muted-foreground hover:bg-muted/80 hover:text-foreground'
+                      }`}
+                      style={{
+                        backgroundColor: on ? `var(--button-${token}-active-bg)` : undefined,
+                        color: on ? `var(--button-${token}-active-fg)` : undefined,
+                      }}
+                      onClick={() => setQuickPanels((p) => ({ ...p, [key]: !p[key] }))}
+                      aria-pressed={on}
+                      aria-label={label}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent
+                    side="right"
+                    style={panelTooltipStyle(token)}
+                    arrowStyle={panelTooltipStyle(token)}
+                  >
+                    <p>{label}</p>
+                  </TooltipContent>
+                </Tooltip>
+              ))}
+            </div>
+          )}
+          {!quick && <div className="w-10 bg-muted/70 border-r border-border flex flex-col items-center py-3 gap-1.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
@@ -1485,17 +2423,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-assistant-active)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-assistant-active)',
-                  fill: 'var(--button-assistant-active)'
-                }}
+                style={panelTooltipStyle('assistant')}
+                arrowStyle={panelTooltipStyle('assistant')}
               >
-                <p>Chat</p>
+                <p>{tc('terms.chat')}</p>
               </TooltipContent>
             </Tooltip>
 
@@ -1520,17 +2451,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-files-active)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-files-active)',
-                  fill: 'var(--button-files-active)'
-                }}
+                style={panelTooltipStyle('files')}
+                arrowStyle={panelTooltipStyle('files')}
               >
-                <p>File Explorer</p>
+                <p>{t('tabs.fileExplorer')}</p>
               </TooltipContent>
             </Tooltip>
             
@@ -1553,19 +2477,12 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   <Code2 className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent 
-                side="right" 
-                className="border-0"
-                style={{ 
-                  backgroundColor: 'var(--button-editor-active)', 
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-editor-active)',
-                  fill: 'var(--button-editor-active)'
-                }}
+              <TooltipContent
+                side="right"
+                style={panelTooltipStyle('editor')}
+                arrowStyle={panelTooltipStyle('editor')}
               >
-                <p>Code Editor</p>
+                <p>{t('tabs.codeEditor')}</p>
               </TooltipContent>
             </Tooltip>
             
@@ -1590,17 +2507,39 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-preview-active)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-preview-active)',
-                  fill: 'var(--button-preview-active)'
-                }}
+                style={panelTooltipStyle('preview')}
+                arrowStyle={panelTooltipStyle('preview')}
               >
-                <p>Preview</p>
+                <p>{t('tabs.preview')}</p>
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  className={`h-6 w-6 px-1 rounded-sm flex items-center justify-center transition-all ${
+                    showElements
+                      ? 'shadow-sm'
+                      : 'bg-transparent text-muted-foreground hover:bg-muted/80 hover:text-foreground'
+                  }`}
+                  style={{
+                    backgroundColor: showElements ? 'var(--button-elements-active-bg)' : undefined,
+                    color: showElements ? 'var(--button-elements-active-fg)' : undefined
+                  }}
+                  onClick={() => togglePanel('elements')}
+                  onMouseEnter={() => handleSidebarHover('elements')}
+                  onMouseLeave={() => handleSidebarHover(null)}
+                  aria-label={showElements ? t('closeInspectorPanel') : t('openInspectorPanel')}
+                >
+                  <ListTree className="h-3.5 w-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent
+                side="right"
+                style={panelTooltipStyle('elements')}
+                arrowStyle={panelTooltipStyle('elements')}
+              >
+                <p>{t('tabs.inspector')}</p>
               </TooltipContent>
             </Tooltip>
 
@@ -1625,17 +2564,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-skills-active, #a855f7)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-skills-active, #a855f7)',
-                  fill: 'var(--button-skills-active, #a855f7)'
-                }}
+                style={panelTooltipStyle('skills', '#a855f7')}
+                arrowStyle={panelTooltipStyle('skills', '#a855f7')}
               >
-                <p>Skills</p>
+                <p>{tc('terms.skills')}</p>
               </TooltipContent>
             </Tooltip>
 
@@ -1663,17 +2595,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-terminal-active, #22c55e)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-terminal-active, #22c55e)',
-                  fill: 'var(--button-terminal-active, #22c55e)'
-                }}
+                style={panelTooltipStyle('terminal', '#22c55e')}
+                arrowStyle={panelTooltipStyle('terminal', '#22c55e')}
               >
-                <p>Console</p>
+                <p>{t('tabs.console')}</p>
               </TooltipContent>
             </Tooltip>
 
@@ -1698,17 +2623,10 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </TooltipTrigger>
               <TooltipContent
                 side="right"
-                className="border-0"
-                style={{
-                  backgroundColor: 'var(--button-checkpoint-active)',
-                  color: 'white'
-                }}
-                arrowStyle={{
-                  backgroundColor: 'var(--button-checkpoint-active)',
-                  fill: 'var(--button-checkpoint-active)'
-                }}
+                style={panelTooltipStyle('checkpoint')}
+                arrowStyle={panelTooltipStyle('checkpoint')}
               >
-                <p>Checkpoints</p>
+                <p>{t('tabs.checkpoints')}</p>
               </TooltipContent>
             </Tooltip>
 
@@ -1730,20 +2648,13 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   <Bug className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent
-                side="right"
-                className="border-0 bg-foreground text-background"
-                arrowStyle={{
-                  backgroundColor: 'var(--foreground)',
-                  fill: 'var(--foreground)'
-                }}
-              >
-                <p>Debug Events</p>
+              <TooltipContent side="right">
+                <p>{t('tabs.debugEvents')}</p>
               </TooltipContent>
             </Tooltip>
 
-          </div>
-          
+          </div>}
+
           {/* Main content area — slot-based layout (max 3 panels) */}
           <div
             ref={panelContainerRef}
@@ -1753,13 +2664,14 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
             onMouseUp={draggingPanel ? handlePanelDragEnd : undefined}
           >
           <PanelDragProvider value={{ onDragStart: handlePanelDragStart, draggingPanel }}>
-          <ResizablePanelGroup ref={panelGroupRef} direction="horizontal" autoSaveId="workspace-slots">
+          <ResizablePanelGroup ref={panelGroupRef} direction="horizontal" autoSaveId={quick ? 'quick-edit-slots' : 'workspace-slots'}>
             {(() => {
               // Build ordered list of visible panels using panelOrder
               const panelMap: Record<string, { minSize: number; content: React.ReactNode }> = {};
 
               if (showChat) panelMap['chat'] = { minSize: 15, content: (
                 <ChatPanel
+                  previewPath={previewPath}
                   events={debugEvents}
                   onRestore={handleRestoreCheckpoint}
                   onRetry={handleRetry}
@@ -1767,8 +2679,8 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   onGenerate={handleGenerate}
                   onStop={handleStop}
                   onContinue={handleContinue}
-                  focusContext={focusContext}
-                  setFocusContext={storeFocusContext}
+                  focusContext={includedFocus}
+                  onClearFocus={handleDesktopClearFocus}
                   focusPreviewSnippet={focusPreviewSnippet}
                   mode={mode}
                   setMode={storeSetMode}
@@ -1779,7 +2691,9 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   getModelDisplayName={getModelDisplayName}
                   isTourLockingInput={isTourLockingInput}
                   onClearChat={clearDebugEvents}
-                  onClose={() => useWorkspaceStore.getState().togglePanel('chat')}
+                  onClose={quick ? () => setQuickPanels((p) => ({ ...p, chat: false })) : () => useWorkspaceStore.getState().togglePanel('chat')}
+                  simpleThread={quickThread}
+                  solo={visiblePanelCount === 1}
                   supportsVision={supportsVision}
                   inputModalities={inputModalities}
                   providerReady={providerReady}
@@ -1789,6 +2703,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   placedBlocks={placedBlocks}
                   onRemovePlacedBlock={handleRemovePlacedBlock}
                   onClearPlacedBlocks={handleClearPlacedBlocks}
+                onCaptureContextScreenshot={handleCaptureContextScreenshot}
                 />
               )};
 
@@ -1801,6 +2716,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                     entryPoint={entryPoint}
                     onSetEntryPoint={handleSetEntryPoint}
                     onAddPromptFile={handleAddPromptFile}
+                    onProjectUpdate={handleProjectSettingsUpdate}
                   />
                 </div>
               )};
@@ -1835,14 +2751,16 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   style={fullscreenPreview ? undefined : { background: `linear-gradient(0deg, rgba(var(--panel-preview-rgb), 0.01), rgba(var(--panel-preview-rgb), 0.01)), var(--card)`, minWidth: '240px' }}
                 >
                   <MultipagePreview
-                    ref={previewRef}
+                    ref={attachDesktopPreview}
                     projectId={project.id}
+                    initialPath={initialPreviewPath}
+                    onPathChange={setPreviewPath}
                     refreshTrigger={refreshTrigger}
-                    onFocusSelection={handleFocusSelection}
+                    onFocusSelection={handleDesktopFocusSelection}
                     hasFocusTarget={Boolean(focusContext)}
                     onClose={fullscreenPreview ? handleExitFullscreen : handleClosePreview}
                     deploymentId={selectedDeploymentId}
-                    onCaptureScreenshot={handleCaptureScreenshot}
+                    simple={quick}
                     entryPoint={entryPoint}
                     runtime={projectRuntime}
                     placementActive={paletteOpen}
@@ -1850,8 +2768,61 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                     onPlacementComplete={handlePlacementComplete}
                     onFullscreen={handleEnterFullscreen}
                     isFullscreen={fullscreenPreview}
+                    provenance
+                    onTreeLevel={handleTreeLevel}
+                    onTreeLevels={handleTreeLevels}
+                    onTreeStale={handleTreeStale}
+                    onSelectionResolved={handleSelectionResolved}
+                    onToolbarAction={handleToolbarAction}
+                    onToolbarHover={handleToolbarHover}
+                    onFrameReady={handleFrameReady}
+                    onStyleComputed={handleStyleComputed}
+                    onStyleProbeResult={handleStyleProbeResult}
                   />
                 </div>
+              )};
+
+              // The mobile tree has its own Elements entry, which keeps its preview mounted
+              // alongside so there is a frame to query; see the mobile block. Note that both
+              // blocks pass `ref={previewRef}` — a pre-existing hazard, untouched here: the
+              // Inspector addresses `inspectorPreview()` rather than that ref.
+              if (showElements) panelMap['elements'] = { minSize: 14, content: (
+                <PanelContainer>
+                  <PanelHeader
+                    icon={ListTree}
+                    title={t('tabs.inspector')}
+                    color="var(--button-elements-active)"
+                    panelKey="elements"
+                    onClose={quick
+                      ? () => setQuickPanels((p) => ({ ...p, elements: false }))
+                      : () => useWorkspaceStore.getState().togglePanel('elements')}
+                  />
+                  <ElementsPanel
+                    ref={elementsPanelRef}
+                    projectId={project.id}
+                    runtime={projectRuntime || 'handlebars'}
+                    previewOpen={showPreview}
+                    onOpenPreview={handleOpenPreviewPanel}
+                    sendToFrame={sendToPreviewFrame}
+                    selection={focusContext}
+                    applyStyle={applyStyle}
+                    removeStyle={removeStyle}
+                    onReadOverrides={readOverrides}
+                    colorTokens={colorTokens}
+                    onReadText={handleReadText}
+                    onApplyText={handleApplyText}
+                    onReplaceImage={handleOpenImagePicker}
+                    imageUrl={selectedImageUrl}
+                    onOpenFile={handleOpenStyleFile}
+                    onAskAgent={handleStyleAskAgent}
+                    onRefreshPreview={handleRefreshPreviewForStyles}
+                    onSelectElement={handleArmFocusTool}
+                    onSelectElementHover={handleSelectElementHover}
+                    focusToolArmed={focusToolArmed}
+                    activeTab={elementsTab}
+                    onTabChange={setElementsTab}
+                  />
+                </PanelContainer>
               )};
 
               if (showCheckpoints) panelMap['checkpoints'] = { minSize: 12, content: (
@@ -1985,15 +2956,16 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
           <div className="flex-1 pb-12 overflow-hidden">
             {activeMobilePanel === 'chat' && (
               <ChatPanel
+                previewPath={previewPath}
                 events={debugEvents}
                 onRestore={handleRestoreCheckpoint}
                 onRetry={handleRetry}
                 generating={generating}
-                onGenerate={handleGenerate}
+                onGenerate={handleMobileGenerate}
                 onStop={handleStop}
                 onContinue={handleContinue}
-                focusContext={focusContext}
-                setFocusContext={storeFocusContext}
+                focusContext={includedFocus}
+                onClearFocus={handleMobileClearFocus}
                 focusPreviewSnippet={focusPreviewSnippet}
                 mode={mode}
                 setMode={storeSetMode}
@@ -2013,6 +2985,8 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 placedBlocks={placedBlocks}
                 onRemovePlacedBlock={handleRemovePlacedBlock}
                 onClearPlacedBlocks={handleClearPlacedBlocks}
+                onCaptureContextScreenshot={handleCaptureContextScreenshot}
+                simpleThread={quickThread}
               />
             )}
 
@@ -2025,6 +2999,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                   entryPoint={entryPoint}
                   onSetEntryPoint={handleSetEntryPoint}
                   onAddPromptFile={handleAddPromptFile}
+                  onProjectUpdate={handleProjectSettingsUpdate}
                 />
               </div>
             )}
@@ -2039,23 +3014,74 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
               </div>
             )}
 
-            {activeMobilePanel === 'preview' && (
-              <div className="h-full overflow-hidden relative" style={{ background: `linear-gradient(0deg, rgba(var(--panel-preview-rgb), 0.01), rgba(var(--panel-preview-rgb), 0.01)), var(--card)` }}>
-                <MultipagePreview
-                  ref={previewRef}
-                  projectId={project.id}
-                  refreshTrigger={refreshTrigger}
-                  onFocusSelection={handleFocusSelection}
-                  hasFocusTarget={Boolean(focusContext)}
-                  onClose={handleClosePreview}
-                  deploymentId={selectedDeploymentId}
-                  onCaptureScreenshot={handleCaptureScreenshot}
-                  entryPoint={entryPoint}
-                  runtime={projectRuntime}
-                  placementActive={paletteOpen}
-                  onPlacementToggle={handlePlacementToggle}
-                  onPlacementComplete={handlePlacementComplete}
-                />
+            {/* Preview and Inspector share this branch, and the preview element keeps one position
+                in the tree across both, so switching between them never remounts the frame or
+                costs a recompile. The Inspector needs a live frame to query, and it stays
+                *visible* rather than hidden behind it: a `display:none` iframe is not guaranteed to
+                lay out, and the styles tab reads computed values. */}
+            {(activeMobilePanel === 'preview' || activeMobilePanel === 'elements') && (
+              <div className="h-full flex flex-col overflow-hidden relative" style={{ background: `linear-gradient(0deg, rgba(var(--panel-preview-rgb), 0.01), rgba(var(--panel-preview-rgb), 0.01)), var(--card)` }}>
+                <div className={`overflow-hidden relative ${activeMobilePanel === 'elements' ? 'h-[45%] shrink-0 border-b border-border' : 'flex-1'}`}>
+                  <MultipagePreview
+                    ref={attachMobilePreview}
+                    projectId={project.id}
+                    initialPath={initialPreviewPath}
+                    onPathChange={setPreviewPath}
+                    refreshTrigger={refreshTrigger}
+                    onFocusSelection={handleMobileFocusSelection}
+                    hasFocusTarget={Boolean(focusContext)}
+                    onClose={handleClosePreview}
+                    deploymentId={selectedDeploymentId}
+                    entryPoint={entryPoint}
+                    runtime={projectRuntime}
+                    placementActive={paletteOpen}
+                    onPlacementToggle={handlePlacementToggle}
+                    onPlacementComplete={handlePlacementComplete}
+                    simple={quick}
+                    provenance={activeMobilePanel === 'elements'}
+                    onTreeLevel={handleTreeLevel}
+                    onTreeLevels={handleTreeLevels}
+                    onTreeStale={handleTreeStale}
+                    onSelectionResolved={handleSelectionResolved}
+                    onFrameReady={handleFrameReady}
+                    onStyleComputed={handleStyleComputed}
+                    onStyleProbeResult={handleStyleProbeResult}
+                    onToolbarAction={handleToolbarAction}
+                  />
+                </div>
+                {activeMobilePanel === 'elements' && (
+                  // flex-col, not just flex-1: the panel's root is `flex-1 min-h-0 flex flex-col`
+                  // and only sizes itself inside a flex column. In a plain block it grew to fit its
+                  // content, so neither tab's overflow-auto pane ever had a bounded height and
+                  // neither scrolled. This mirrors PanelContainer, which is what wraps it on desktop.
+                  <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                    <ElementsPanel
+                      ref={mobileElementsPanelRef}
+                      projectId={project.id}
+                      runtime={projectRuntime || 'handlebars'}
+                      previewOpen
+                      onOpenPreview={handleOpenPreviewPanel}
+                      sendToFrame={sendToPreviewFrame}
+                      selection={focusContext}
+                      applyStyle={applyStyle}
+                      removeStyle={removeStyle}
+                      onReadOverrides={readOverrides}
+                      colorTokens={colorTokens}
+                      onReadText={handleReadText}
+                      onApplyText={handleApplyText}
+                      onReplaceImage={handleOpenImagePicker}
+                      imageUrl={selectedImageUrl}
+                      onOpenFile={handleOpenStyleFile}
+                      onAskAgent={handleStyleAskAgent}
+                      onRefreshPreview={handleRefreshPreviewForStyles}
+                      onSelectElement={handleArmFocusTool}
+                      onSelectElementHover={handleSelectElementHover}
+                      focusToolArmed={focusToolArmed}
+                      activeTab={elementsTab}
+                      onTabChange={setElementsTab}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -2114,7 +3140,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 <MessageSquare className="h-4 w-4" />
               </button>
 
-              <button
+              {!quick && <button
                 className={`flex items-center justify-center py-2 px-2 rounded-lg transition-all shadow-sm ${
                   activeMobilePanel === 'files'
                     ? 'text-white'
@@ -2126,9 +3152,9 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('files'); }}
               >
                 <FolderTree className="h-4 w-4" />
-              </button>
+              </button>}
 
-              <button
+              {!quick && <button
                 className={`flex items-center justify-center py-2 px-2 rounded-lg transition-all shadow-sm ${
                   activeMobilePanel === 'editor'
                     ? 'text-white'
@@ -2140,7 +3166,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('editor'); }}
               >
                 <Code2 className="h-4 w-4" />
-              </button>
+              </button>}
 
               <button
                 className={`flex items-center justify-center py-2 px-2 rounded-lg transition-all shadow-sm ${
@@ -2156,7 +3182,24 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                 <Eye className="h-4 w-4" />
               </button>
 
-              {/* Overflow menu */}
+              <button
+                className={`flex items-center justify-center py-2 px-2 rounded-lg transition-all shadow-sm ${
+                  activeMobilePanel === 'elements'
+                    ? 'text-white'
+                    : 'bg-transparent text-muted-foreground hover:bg-muted/80 hover:text-foreground'
+                }`}
+                style={{
+                  backgroundColor: activeMobilePanel === 'elements' ? 'var(--button-elements-active)' : undefined,
+                }}
+                onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('elements'); }}
+                aria-label={t('tabs.inspector')}
+              >
+                <ListTree className="h-4 w-4" />
+              </button>
+
+              {/* Overflow menu. Quick edit has nothing in it: checkpoints, console, skills and
+                  debug are all outside what it offers. */}
+              {!quick && 
               <div className="relative">
                 <button
                   className={`relative flex items-center justify-center py-2 px-2 rounded-lg transition-all shadow-sm ${
@@ -2186,7 +3229,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                         onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('checkpoints'); }}
                       >
                         <History className="h-4 w-4" />
-                        <span>Checkpoints</span>
+                        <span>{t('tabs.checkpoints')}</span>
                       </button>
                       <button
                         className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm transition-colors ${
@@ -2198,7 +3241,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                         onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('console'); }}
                       >
                         <TerminalIcon className="h-4 w-4" />
-                        <span>Console</span>
+                        <span>{t('tabs.console')}</span>
                         {hasUnreadConsole && activeMobilePanel !== 'console' && (
                           <span className="ml-auto h-2 w-2 rounded-full bg-[var(--button-terminal-active,#22c55e)]" />
                         )}
@@ -2213,7 +3256,7 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                         onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('skills'); }}
                       >
                         <Sparkles className="h-4 w-4" />
-                        <span>Skills</span>
+                        <span>{tc('terms.skills')}</span>
                       </button>
                       <button
                         className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm transition-colors ${
@@ -2225,12 +3268,12 @@ export function Workspace({ project, onBack, workspaceId }: WorkspaceProps) {
                         onClick={() => { useWorkspaceStore.getState().setActiveMobilePanel('debug'); }}
                       >
                         <Bug className="h-4 w-4" />
-                        <span>Debug</span>
+                        <span>{t('tabs.debugShort')}</span>
                       </button>
                     </div>
                   </>
                 )}
-              </div>
+              </div>}
             </div>
           </div>
         </div>

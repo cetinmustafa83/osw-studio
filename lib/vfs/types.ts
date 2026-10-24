@@ -11,6 +11,9 @@ export interface Project {
     defaultTemplate?: string;
     globalStyles?: string;
     previewEntryPoint?: string;  // defaults to '/index.html' when absent
+    databaseSchema?: string;     // project database DDL; see lib/vfs/project-schema.ts
+    /** Seeded from the template that made the project, then owned and edited by the project. */
+    promptSuggestions?: PromptSuggestion[];
     hfSpace?: {
       repoId: string;        // "<username>/<slug>"
       url: string;           // https://huggingface.co/spaces/<repoId>
@@ -25,6 +28,8 @@ export interface Project {
   lastSyncedAt?: Date | null; // Server mode: when project was last synced with server
   serverUpdatedAt?: Date | null; // Server mode: cached server's updatedAt timestamp
   syncStatus?: 'synced' | 'syncing' | 'error' | 'never-synced'; // Server mode: current sync state
+  /** Last server revision this copy has observed. Server-mode only; ignored in browser mode. */
+  revision?: number;
   costTracking?: {
     totalCost: number;
     providerBreakdown: Record<string, {
@@ -48,6 +53,8 @@ export interface Project {
         output: number;
       };
       correction?: boolean;
+      /** A server run's running token total, so a call that cost nothing still counts once. */
+      taskTokens?: number;
     }>;
   };
 }
@@ -59,7 +66,6 @@ export interface Deployment {
   projectId: string;
   name: string;
   slug?: string;
-  enabled: boolean;
 
   // Publishing configuration
   underConstruction: boolean;
@@ -74,6 +80,30 @@ export interface Deployment {
   // State tracking
   settingsVersion: number;
   lastPublishedVersion?: number;
+
+  /**
+   * Where this deployment is actually reachable, computed by the server.
+   *
+   * A slug alone does not mean the deployment is served at a subdomain: publish assigns one
+   * regardless, and only the Caddy static proxy routes them. The UI must not derive this from
+   * `slug` + `window.location.hostname`, which produces a dead `https://{slug}.localhost` on any
+   * install without the proxy. Absent on locally-created deployments not yet round-tripped.
+   */
+  publicUrl?: string;
+
+  // Review mode (private commentable copy)
+  review?: ReviewConfig;
+
+  /**
+   * Open review threads, attached by the deployments list endpoint for its badge. Server-derived and
+   * never stored: absent means none, or that review is off, or that no review copy has been built.
+   */
+  openReviewThreads?: number;
+  /**
+   * Set by the deployments list endpoint when the project behind the deployment no longer exists on
+   * the server. A published deployment keeps serving its last build; it needs another project to republish.
+   */
+  projectMissing?: boolean;
 
   // Preview
   previewImage?: string; // base64 data URL of deployment screenshot
@@ -91,7 +121,6 @@ export interface Deployment {
 // Legacy: Publish Settings (kept for backward compatibility)
 export interface PublishSettings {
   // Status
-  enabled: boolean;
   underConstruction: boolean;
   customDomain?: string;
 
@@ -109,9 +138,23 @@ export interface PublishSettings {
   // Compliance
   compliance: ComplianceConfig;
 
+  // No `review` here on purpose: PublishSettings is the input to published public output — injected
+  // HTML, sitemap, robots — and a review block carries a bcrypt hash. `Deployment.review` is the
+  // one field review mode is read from and written to.
+
   // State tracking
   settingsVersion: number;
   lastPublishedVersion?: number;
+}
+
+export interface ReviewConfig {
+  enabled: boolean;
+  /** bcrypt. Never sent to a client — the API reports `reviewPasswordSet` instead. */
+  passwordHash?: string;
+  /** ISO timestamp. Absent means no expiry. */
+  expiresAt?: string;
+  /** Instance or workspace mail must also be configured for anything to send. */
+  notifyByEmail?: boolean;
 }
 
 export interface ScriptConfig {
@@ -195,7 +238,7 @@ export interface VirtualFile {
   projectId: string;
   path: string;
   name: string;
-  type: 'html' | 'css' | 'js' | 'json' | 'text' | 'template' | 'image' | 'video' | 'binary';
+  type: 'html' | 'css' | 'js' | 'json' | 'text' | 'template' | 'image' | 'video' | 'audio' | 'font' | 'binary';
   content: string | ArrayBuffer;
   mimeType: string;
   size: number;
@@ -210,6 +253,22 @@ export interface VirtualFile {
     isServerContext?: boolean;
     isReadOnly?: boolean;
   };
+}
+
+/**
+ * Whether a record is build output injected into a listing rather than a file in storage.
+ *
+ * `VirtualFileSystem.getAllFilesAndDirectories` adds the records `setGeneratedFile` holds —
+ * the bundler's `bundle.js` / `bundle.css` — to its own results whatever it was asked for, so every
+ * caller that walks a project's files has to screen them out. `checkpointManager.createCheckpoint`
+ * already does exactly this.
+ *
+ * Test the record, never the path. The injection is skipped when the project genuinely owns that
+ * path, so a path test — `vfs.isGeneratedPath(file.path)` — discards the project's real source file
+ * instead, and only in a session where the bundler happened to have run.
+ */
+export function isInjectedGeneratedFile(file: { metadata?: { isGenerated?: boolean } }): boolean {
+  return file.metadata?.isGenerated === true;
 }
 
 export interface FileTreeNode {
@@ -242,6 +301,8 @@ export const MIME_TYPES: Record<FileType, string> = {
   template: 'text/x-handlebars-template',
   image: 'image/*',
   video: 'video/*',
+  audio: 'audio/*',
+  font: 'font/*',
   binary: 'application/octet-stream'
 };
 
@@ -250,10 +311,26 @@ export const SUPPORTED_EXTENSIONS = {
   css: ['css'],
   js: ['js', 'mjs', 'jsx', 'ts', 'tsx', 'svelte', 'vue', 'py', 'lua'],
   json: ['json'],
-  text: ['txt', 'md', 'xml', 'svg'],
+  text: [
+    'txt', 'md', 'xml', 'svg',
+    // Formats with no runtime here, which is not the same as no support: the agent edits them,
+    // they survive a download, and they run wherever you take them. A .php moved to a WordPress
+    // install is the motivating case.
+    'php', 'phtml', 'ejs', 'erb', 'twig', 'njk', 'liquid', 'mustache', 'astro',
+    'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'env', 'properties', 'jsonc', 'json5',
+    'sql', 'csv', 'tsv', 'graphql', 'gql',
+    'sh', 'bash', 'zsh', 'fish', 'bat', 'ps1', 'mk',
+    'java', 'rb', 'go', 'rs', 'c', 'h', 'cpp', 'hpp', 'cs', 'kt', 'swift', 'pl', 'r', 'scala', 'dart',
+    'scss', 'sass', 'less', 'styl',
+    'rst', 'adoc', 'tex', 'log', 'diff', 'patch',
+    'gitignore', 'gitattributes', 'dockerignore', 'editorconfig', 'npmrc', 'nvmrc', 'example',
+  ],
   template: ['hbs', 'handlebars'],
   image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp'],
-  video: ['mp4', 'webm', 'ogg']
+  video: ['mp4', 'webm', 'ogv'],
+  audio: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'oga', 'ogg', 'opus'],
+  font: ['woff', 'woff2', 'ttf', 'otf', 'eot'],
+  binary: ['pdf', 'zip', 'wasm']
 };
 
 export const FILE_SIZE_LIMITS = {
@@ -265,19 +342,51 @@ export const FILE_SIZE_LIMITS = {
   template: 5 * 1024 * 1024,
   image: 10 * 1024 * 1024,
   video: 50 * 1024 * 1024,
+  audio: 25 * 1024 * 1024,
+  font: 5 * 1024 * 1024,
   binary: 10 * 1024 * 1024
 };
 
+/** Extensionless files that are text. Matched on the whole filename, lowercased. */
+export const TEXT_FILENAMES: ReadonlySet<string> = new Set([
+  'dockerfile', 'containerfile', 'makefile', 'rakefile', 'gemfile', 'procfile', 'brewfile',
+  'license', 'licence', 'notice', 'authors', 'contributors', 'changelog', 'readme', 'codeowners',
+  'jenkinsfile', 'vagrantfile', 'caddyfile', 'justfile',
+]);
+
+/**
+ * Coarse category for a path, used for presentation: which icon to show, which viewer to open,
+ * which size cap to apply. It does NOT decide how content is stored or transported — that follows
+ * the content itself, because an extension is a guess and a wrong guess corrupted the file.
+ *
+ * Unknown extensions are 'binary', not 'text'. Reading unknown bytes as text destroys them;
+ * treating text as bytes only costs you the editor. The safe default is the one that preserves
+ * data, and it means a format nobody enumerated — .glb, .wasm, whatever comes next — just works.
+ */
 export function getFileTypeFromPath(path: string): FileType {
-  const ext = path.split('.').pop()?.toLowerCase();
-  
+  const name = path.split('/').pop()?.toLowerCase() || '';
+
+  // Text files that carry no extension. `'Dockerfile'.split('.').pop()` returns the whole name, so
+  // without this they fall through to 'binary' and get read as bytes.
+  if (TEXT_FILENAMES.has(name)) return 'text';
+
+  const ext = path.split('.').pop()?.toLowerCase() || '';
+
   for (const [type, extensions] of Object.entries(SUPPORTED_EXTENSIONS)) {
-    if (extensions.includes(ext || '')) {
+    if (extensions.includes(ext)) {
       return type as FileType;
     }
   }
-  
-  return 'text';
+
+  return 'binary';
+}
+
+/**
+ * Whether a path should be read and held as text. The inverse of the old allow-list: a short,
+ * closed set of genuinely-textual formats, with everything else treated as bytes.
+ */
+export function isTextExtension(path: string): boolean {
+  return !isBinaryFileType(getFileTypeFromPath(path));
 }
 
 export function getSpecificMimeType(path: string): string {
@@ -319,20 +428,44 @@ export function getSpecificMimeType(path: string): string {
     
     'mp4': 'video/mp4',
     'webm': 'video/webm',
-    'ogg': 'video/ogg'
+    'ogv': 'video/ogg',
+
+    'mp3': 'audio/mpeg',
+    'wav': 'audio/wav',
+    'm4a': 'audio/mp4',
+    'aac': 'audio/aac',
+    'flac': 'audio/flac',
+    'oga': 'audio/ogg',
+    'ogg': 'audio/ogg',
+    'opus': 'audio/opus',
+
+    'woff': 'font/woff',
+    'woff2': 'font/woff2',
+    'ttf': 'font/ttf',
+    'otf': 'font/otf',
+    'eot': 'application/vnd.ms-fontobject',
+
+    'pdf': 'application/pdf',
+    'zip': 'application/zip',
+    'wasm': 'application/wasm'
   };
   
   return mimeMap[ext || ''] || 'application/octet-stream';
 }
 
-export function isFileSupported(fileName: string): boolean {
-  const ext = fileName.split('.').pop()?.toLowerCase();
-  for (const extensions of Object.values(SUPPORTED_EXTENSIONS)) {
-    if (extensions.includes(ext || '')) {
-      return true;
-    }
-  }
-  return false;
+/**
+ * Whether a file of this type holds bytes rather than text.
+ *
+ * One place to ask, so a new binary category cannot be added and then silently mishandled by a
+ * caller that happened to enumerate types by hand — which is how audio, fonts and PDFs ended up
+ * being treated as text everywhere.
+ */
+const BINARY_FILE_TYPES: ReadonlySet<FileType> = new Set<FileType>([
+  'image', 'video', 'audio', 'font', 'binary',
+]);
+
+function isBinaryFileType(type: FileType): boolean {
+  return BINARY_FILE_TYPES.has(type);
 }
 
 export function getMimeType(type: FileType): string {
@@ -340,6 +473,35 @@ export function getMimeType(type: FileType): string {
 }
 
 // Template System Types
+
+/**
+ * What someone is setting out to make, which is how the template list is organised.
+ *
+ * Deliberately not the runtime. A Static project can be any of these, and someone who wants a wiki
+ * does not start by deciding between Handlebars and Preact. The runtime stays on the row as a badge
+ * and stays searchable, but it no longer decides where a template appears.
+ */
+export type TemplateIntent = 'starter' | 'website' | 'workspace' | 'app' | 'project-kit';
+
+/**
+ * A first thing to ask the assistant, offered above the composer on an empty chat.
+ *
+ * Belongs to the project, not to the template: a template seeds these when the project is created
+ * and has no say afterwards, so they can be edited, added to and removed like anything else in the
+ * project. A template that ships none leaves the project with the generic starters.
+ */
+export interface PromptSuggestion {
+  id: string;
+  /** What the button says. Short enough to sit on one line. */
+  label: string;
+  /** What lands in the composer. Written as an instruction, not a topic. */
+  prompt: string;
+  /**
+   * Preview paths this suggestion is offered on, as globs. Absent or empty means every page.
+   * Presence of the field is what the editor's toggle reflects.
+   */
+  paths?: string[];
+}
 
 export interface CustomTemplate {
   id: string;
@@ -362,6 +524,10 @@ export interface CustomTemplate {
     thumbnail?: string;           // Base64 data URL
     previewImages?: string[];     // Array of base64 images
     downloadUrl?: string;
+    /** Optional. Templates without one are listed together rather than guessed at. */
+    intent?: TemplateIntent;
+    /** Seeds `Project.settings.promptSuggestions` when a project is made from this template. */
+    promptSuggestions?: PromptSuggestion[];
   };
   runtime?: ProjectRuntime;
   importedAt: Date;

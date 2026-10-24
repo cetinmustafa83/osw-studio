@@ -46,7 +46,7 @@ export async function POST(
     const { adapter, workspaceId } = await getWorkspaceContext(params);
 
     const body = await request.json();
-    const { project } = body as { project: Project };
+    const { project, baseRevision } = body as { project: Project; baseRevision?: number };
 
     if (!project || !project.id) {
       return NextResponse.json(
@@ -58,9 +58,7 @@ export async function POST(
     // Check if project exists
     const existing = await adapter.getProject(project.id);
 
-    // Quota enforcement for new projects (managed mode only)
-    const isManagedMode = !!process.env.NEXT_PUBLIC_GATEWAY_URL;
-    if (!existing && isManagedMode) {
+    if (!existing) {
       const workspace = getWorkspaceById(workspaceId);
       if (workspace) {
         const projects = await adapter.listProjects();
@@ -73,13 +71,56 @@ export async function POST(
       }
     }
 
-    if (existing) {
-      await adapter.updateProject(project);
-    } else {
-      await adapter.createProject(project);
+    const base = typeof baseRevision === 'number' ? baseRevision : 0;
+    let stored = existing;
+    try {
+      stored = adapter.runTransaction(() => {
+        const current = adapter.getProjectSync(project.id);
+        const currentRev = current?.revision ?? 0;
+        if (current && base !== currentRev) {
+          const err = new Error('stale-revision') as Error & { revision: number; serverUpdatedAt: Date };
+          err.revision = currentRev;
+          err.serverUpdatedAt = current.updatedAt;
+          throw err;
+        }
+        if (!current) {
+          void adapter.createProject(project);
+          const row = adapter.getProjectSync(project.id);
+          if (!row) {
+            throw new Error('Failed to create project');
+          }
+          return row;
+        }
+        if (base !== currentRev) {
+          const err = new Error('stale-revision') as Error & { revision: number; serverUpdatedAt: Date };
+          err.revision = currentRev;
+          err.serverUpdatedAt = current.updatedAt;
+          throw err;
+        }
+        void adapter.updateProject(project);
+        const next = adapter.bumpRevision(project.id, currentRev);
+        const row = adapter.getProjectSync(project.id);
+        if (next == null || !row) {
+          const err = new Error('stale-revision') as Error & { revision: number; serverUpdatedAt: Date };
+          err.revision = currentRev;
+          err.serverUpdatedAt = current.updatedAt;
+          throw err;
+        }
+        row.revision = next;
+        return row;
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'stale-revision') {
+        const stale = error as Error & { revision: number; serverUpdatedAt: Date };
+        return NextResponse.json(
+          { error: 'conflict', reason: 'stale', revision: stale.revision, serverUpdatedAt: stale.serverUpdatedAt },
+          { status: 409 }
+        );
+      }
+      throw error;
     }
 
-    return NextResponse.json({ success: true, project });
+    return NextResponse.json({ success: true, project: stored, revision: stored?.revision });
   } catch (error) {
     logger.error('[API /api/w/[workspaceId]/sync/projects POST] Error:', error);
 

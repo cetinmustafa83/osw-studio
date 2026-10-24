@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ProviderId, InputModality } from '@/lib/llm/providers/types';
+import { ProviderId, InputModality, type OutputModality, type ProviderModel } from '@/lib/llm/providers/types';
 import { getProvider } from '@/lib/llm/providers/registry';
 import { assertPublicHttpUrl } from '@/lib/llm/providers/url-safety';
+import { sanitizeCustomHeaders } from '@/lib/llm/providers/custom-headers';
 import { CODEX_BASE_URL, createCodexHeaders, getCodexAccountId } from '@/lib/llm/codex-utils';
 import { logger } from '@/lib/utils';
 import pkg from '@/package.json';
 import type { ModelEntry } from '@/lib/llm/llm-client';
+import { OPENROUTER_ATTRIBUTION } from '@/lib/llm/request-builder';
 
 // Shape of an entry in GET /backend-api/codex/models (only the fields we read).
 interface CodexCatalogModel {
@@ -21,9 +23,43 @@ interface CodexCatalogModel {
 
 const CODEX_DEFAULT_MODALITIES: InputModality[] = ['text', 'image'];
 
+// Entries of GET https://gen.pollinations.ai/v1/models (only the fields we read).
+interface PollinationsModel {
+  id: string;
+  title?: string;
+  category?: string;
+  community?: boolean;
+  supported_endpoints?: string[];
+  context_length?: number;
+  tools?: boolean;
+  reasoning?: boolean;
+  input_modalities?: InputModality[];
+  output_modalities?: string[];
+  health?: { status?: string };
+}
+
+function isHealthStatus(value: unknown): value is NonNullable<ProviderModel['health']> {
+  return value === 'healthy' || value === 'degraded' || value === 'down';
+}
+
+// Entries of GET https://ai-gateway.vercel.sh/v1/models (only the fields we read).
+interface VercelModel {
+  id: string;
+  name?: string;
+  type?: string;
+  context_window?: number;
+  max_tokens?: number;
+  tags?: string[];
+  modalities?: { input?: InputModality[] };
+  pricing?: { input?: string; output?: string };
+}
+
+/** Ceiling for a user-supplied endpoint's model list. Long enough for a cold gateway. */
+const DISCOVERY_TIMEOUT_MS = 15_000;
+
 export async function POST(request: NextRequest) {
   try {
-    const { apiKey, provider, baseUrl: requestBaseUrl } = await request.json();
+    const { apiKey, provider, baseUrl: requestBaseUrl, customHeaders: requestCustomHeaders } = await request.json();
     
     if (!provider) {
       return NextResponse.json(
@@ -54,8 +90,7 @@ export async function POST(request: NextRequest) {
           const orResponse = await fetch('https://openrouter.ai/api/v1/models', {
             headers: {
               'Authorization': `Bearer ${apiKey}`,
-              'HTTP-Referer': request.headers.get('referer') || 'http://localhost:3000',
-              'X-Title': 'OSW-Studio'
+              ...OPENROUTER_ATTRIBUTION,
             }
           });
           if (orResponse.ok) {
@@ -132,6 +167,7 @@ export async function POST(request: NextRequest) {
               inputModalities: model.input_modalities ?? CODEX_DEFAULT_MODALITIES,
               outputModalities: ['text'],
             }));
+          models.push(...(providerConfig.models || []).filter(model => model.outputModalities?.includes('image')));
           break;
         }
 
@@ -155,8 +191,24 @@ export async function POST(request: NextRequest) {
             const ollamaResponse = await fetch(`http://127.0.0.1:11434/api/tags`);
             if (ollamaResponse.ok) {
               const ollamaData = await ollamaResponse.json();
-              // Ollama returns models array directly in the response
-              models = ollamaData.models?.map((m: any) => m.name) || [];
+              const names: string[] = ollamaData.models?.map((m: any) => m.name) || [];
+              // The trained limit from /api/show. The window a model is actually loaded with is
+              // the provider's context-length setting, which bounds compaction on the client.
+              models = await Promise.all(names.map(async (id) => {
+                try {
+                  const show = await fetch(`http://127.0.0.1:11434/api/show`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: id }),
+                  });
+                  const info = show.ok ? ((await show.json())?.model_info ?? {}) : {};
+                  const entry = Object.entries(info).find(([k]) => k.endsWith('.context_length'));
+                  const trained = entry && typeof entry[1] === 'number' ? entry[1] : undefined;
+                  return trained ? { id, contextLength: trained } : { id };
+                } catch {
+                  return { id };
+                }
+              }));
             }
           } catch (error) {
             logger.debug('Ollama models fetch failed (server not running?):', error);
@@ -209,7 +261,8 @@ export async function POST(request: NextRequest) {
             models = (geminiData.models || [])
               .filter((m: any) =>
                 m.supportedGenerationMethods?.includes('generateContent') &&
-                /gemini/i.test(m.name)
+                /gemini/i.test(m.name) &&
+                !/image|tts|transcribe|robotics|computer-use|omni|deep-research|antigravity/i.test(m.name)
               )
               .map((m: any) => ({
                 id: m.name.replace('models/', ''),
@@ -257,6 +310,79 @@ export async function POST(request: NextRequest) {
           break;
         }
 
+        case 'pollinations': {
+          // The catalog is public; the key only matters for generation. Community models are run by
+          // third-party operators, so project content would go to whoever runs them: left out. So are
+          // the decision models (`/alpha/decisions`), third-party judges that cannot chat or use
+          // tools, whose `community` flag is not set.
+          const polResponse = await fetch('https://gen.pollinations.ai/v1/models', {
+            signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+          });
+          if (polResponse.ok) {
+            const polData = await polResponse.json();
+            const list: PollinationsModel[] = Array.isArray(polData) ? polData : (polData.data ?? []);
+            const health = (m: PollinationsModel) => (isHealthStatus(m.health?.status) ? { health: m.health.status } : {});
+            const text = list
+              .filter((m) => m.category === 'text' && !m.community && !m.supported_endpoints?.includes('/alpha/decisions'))
+              .map((m) => ({
+                id: m.id,
+                name: m.title || m.id,
+                contextLength: m.context_length,
+                supportsFunctions: m.tools === true,
+                supportsReasoning: m.reasoning === true,
+                inputModalities: m.input_modalities,
+                ...health(m),
+              }));
+            // For the image slot; generated through `/v1/images/generations` (see /api/generate-image).
+            const images = list
+              .filter((m) => m.category === 'image' && !m.community
+                && m.output_modalities?.includes('image')
+                && m.supported_endpoints?.includes('/v1/images/generations'))
+              .map((m) => ({
+                id: m.id,
+                name: m.title || m.id,
+                inputModalities: m.input_modalities,
+                outputModalities: ['image'] as OutputModality[],
+                ...health(m),
+              }));
+            models = [...text, ...images];
+          }
+          break;
+        }
+
+        case 'vercel': {
+          const vercelResponse = await fetch('https://ai-gateway.vercel.sh/v1/models', {
+            signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+          });
+          if (vercelResponse.ok) {
+            const vercelData = await vercelResponse.json();
+            const list: VercelModel[] = vercelData.data ?? [];
+            const perMillion = (v: unknown) => {
+              const n = Number(v);
+              return Number.isFinite(n) ? n * 1_000_000 : undefined;
+            };
+            models = list
+              .filter((m) => m.type === 'language')
+              .map((m) => {
+                const tags: string[] = Array.isArray(m.tags) ? m.tags : [];
+                const input = perMillion(m.pricing?.input);
+                const output = perMillion(m.pricing?.output);
+                return {
+                  id: m.id,
+                  name: m.name || m.id,
+                  contextLength: m.context_window,
+                  maxTokens: m.max_tokens,
+                  supportsFunctions: tags.includes('tool-use'),
+                  supportsReasoning: tags.includes('reasoning'),
+                  inputModalities: m.modalities?.input,
+                  ...(input !== undefined && output !== undefined ? { pricing: { input, output } } : {}),
+                  ...(tags.includes('free') ? { free: true } : {}),
+                };
+              });
+          }
+          break;
+        }
+
         default:
           // For other OpenAI-compatible providers (including custom ones)
           if (effectiveBaseUrl) {
@@ -264,7 +390,13 @@ export async function POST(request: NextRequest) {
             if (apiKey) {
               headers['Authorization'] = `Bearer ${apiKey}`;
             }
-            const defaultResponse = await fetch(`${effectiveBaseUrl}/models`, { headers });
+            // Merged after the token and unable to reach Authorization, which
+            // sanitizeCustomHeaders refuses so the two can never disagree.
+            Object.assign(headers, sanitizeCustomHeaders(requestCustomHeaders).headers);
+            const defaultResponse = await fetch(`${effectiveBaseUrl}/models`, {
+              headers,
+              signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+            });
             const responseText = await defaultResponse.text();
             if (defaultResponse.ok) {
               try {

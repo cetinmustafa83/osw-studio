@@ -14,7 +14,7 @@ import 'server-only';
 import { getSQLiteAdapter, getWorkspaceAdapter } from '@/lib/vfs/adapters/server';
 import { RuntimeDatabase } from '@/lib/vfs/adapters/runtime-database';
 import { ProjectDatabase } from '@/lib/vfs/adapters/project-database';
-import { projectDatabaseExists, getProjectDatabasePath } from '@/lib/vfs/adapters/sqlite-connection';
+import { projectDatabaseExists, getProjectDatabasePath, runtimeDatabaseExists } from '@/lib/vfs/adapters/sqlite-connection';
 import { encryptSecret, isEncryptionConfigured } from '@/lib/edge-functions/secrets-crypto';
 
 export interface ExtractionSummary {
@@ -61,9 +61,11 @@ export async function extractBackendFeatures(
   const secrets = adapter.listSecrets ? await adapter.listSecrets(projectId) : [];
   const scheduledFunctions = adapter.listScheduledFunctions ? await adapter.listScheduledFunctions(projectId) : [];
 
-  // If no backend features, nothing to do
+  // A project with no backend features still clears what an earlier publish left in the runtime
+  // database (another project's, or functions since deleted). Only a deployment that never had one
+  // has nothing to do.
   if (edgeFunctions.length === 0 && serverFunctions.length === 0 &&
-      secrets.length === 0 && scheduledFunctions.length === 0) {
+      secrets.length === 0 && scheduledFunctions.length === 0 && !runtimeDatabaseExists(deploymentId)) {
     return summary;
   }
 
@@ -198,13 +200,16 @@ export async function extractBackendFeatures(
   }
 
   // Extract project database schema + data to deployment runtime
-  if (projectDatabaseExists(projectId)) {
+  // A workspace keeps its project databases under its own directory, where the project's own
+  // tables were created; the shared data directory only holds the legacy default workspace's.
+  const projectDbBaseDir = adapter.getProjectDatabaseBaseDir();
+  if (projectDatabaseExists(projectId, projectDbBaseDir)) {
     try {
       // Validate projectId is a safe identifier (UUID format)
       if (!/^[a-f0-9-]+$/i.test(projectId)) {
         summary.errors.push('Project database: invalid project ID format');
       } else {
-        const projectDb = new ProjectDatabase(projectId);
+        const projectDb = new ProjectDatabase(projectId, projectDbBaseDir);
         projectDb.init();
         const tables = projectDb.getTableSchema();
 
@@ -214,7 +219,7 @@ export async function extractBackendFeatures(
           runtimeDb.executeDDL(schemaSql);
 
           // Use ATTACH to efficiently copy data
-          const projectDbPath = getProjectDatabasePath(projectId);
+          const projectDbPath = getProjectDatabasePath(projectId, projectDbBaseDir);
           runtimeDb.executeDDL(`ATTACH DATABASE '${projectDbPath.replace(/'/g, "''")}' AS project_db`);
 
           for (const table of tables) {

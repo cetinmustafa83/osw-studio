@@ -1,8 +1,12 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { VirtualFile, isFileSupported, FILE_SIZE_LIMITS, getFileTypeFromPath } from '@/lib/vfs/types';
+import { useTranslations } from 'next-intl';
+import { useArchiveMessage } from '@/lib/i18n/use-archive-message';
+import { VirtualFile, Project, FILE_SIZE_LIMITS, getFileTypeFromPath } from '@/lib/vfs/types';
 import { vfs } from '@/lib/vfs';
+import { collectEntryFiles } from '@/lib/vfs/archive/read-folder';
+import { uploadFileToProject, type UploadFileOptions, type UploadOutcome } from '@/lib/vfs/upload-file';
 import { logger, cn } from '@/lib/utils';
 import {
   ChevronRight,
@@ -12,6 +16,9 @@ import {
   FolderOpen,
   FolderTree,
   Upload,
+  Download,
+  Import,
+  FileArchive,
   Image,
   Video,
   Eye,
@@ -32,6 +39,14 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Input } from '@/components/ui/input';
+import { ImportDialog, type ImportDialogSource } from '@/components/import-dialog';
+import { pickFolderSource } from '@/components/import-dialog/pick';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { toast } from 'sonner';
 
 interface FileExplorerProps {
@@ -41,6 +56,8 @@ interface FileExplorerProps {
   entryPoint?: string;
   onSetEntryPoint?: (path: string) => void;
   onAddPromptFile?: () => void;
+  /** vfs.updateProject fires no event; this callback syncs the workspace store after an import changes runtime or entry point. */
+  onProjectUpdate?: (project: Project) => void;
 }
 
 interface FileTreeItem {
@@ -50,7 +67,12 @@ interface FileTreeItem {
   children?: FileTreeItem[];
 }
 
-export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onSetEntryPoint, onAddPromptFile }: FileExplorerProps) {
+export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onSetEntryPoint, onAddPromptFile, onProjectUpdate }: FileExplorerProps) {
+  const t = useTranslations('fileExplorer');
+  const tc = useTranslations('common');
+  const archiveMessage = useArchiveMessage();
+  const tw = useTranslations('workspace');
+  const tp = useTranslations('projects');
   const [files, setFiles] = useState<VirtualFile[]>([]);
   const [fileTree, setFileTree] = useState<FileTreeItem[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set(['/']));
@@ -66,8 +88,18 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
     if (typeof window === 'undefined') return false;
     return localStorage.getItem(`osw-prompt-dismissed-${projectId}`) === 'true';
   });
+  const [importSource, setImportSource] = useState<ImportDialogSource | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [projectName, setProjectName] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const loadFilesVersionRef = useRef(0);
+
+  // A fresh object every time, so the dialog re-analyses whenever the user picks something new.
+  const openImport = useCallback((source: ImportDialogSource) => {
+    setImportSource(source);
+    setImportOpen(true);
+  }, []);
 
   // Check if a path is a transient/read-only path (skills or server context)
   const isTransientPath = (path: string): boolean => {
@@ -185,6 +217,24 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
       window.removeEventListener('filesChanged', handleFilesChanged);
     };
   }, [projectId, loadFiles]);
+
+  // Only the import dialog's title uses this, so a failed read costs the name and nothing else —
+  // the dialog says 'this project' instead. getProject throws rather than returning null.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await vfs.init();
+        const project = await vfs.getProject(projectId);
+        if (!cancelled) setProjectName(project.name);
+      } catch (error) {
+        logger.error('Failed to read the project name:', error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
 
   const buildFileTree = (items: Array<VirtualFile | { path: string; name: string; type: 'directory' }>, includeHidden: boolean): FileTreeItem[] => {
     // Filter out hidden files/directories unless includeHidden is true
@@ -331,8 +381,49 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
     }
   };
 
+  const handleDownloadProject = async () => {
+    const toastId = toast.loading(t('preparingDownload'));
+
+    try {
+      const { exportProjectArchive } = await import('@/lib/vfs/archive/export');
+      const project = await vfs.getProject(projectId);
+      const { blob, warnings } = await exportProjectArchive(vfs, projectId);
+
+      const slug = project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+      const date = new Date().toISOString().split('T')[0];
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slug}-${date}.zip`;
+      // Firefox ignores click() on a detached anchor
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      if (warnings.length > 0) {
+        // Each warning names what was left out and why. Held longer because there is something to read.
+        logger.warn('Archive export warnings:', warnings);
+        toast.warning(
+          t('downloadedWithOmissions', { count: warnings.length }),
+          {
+            id: toastId,
+            description: warnings.map((warning) => archiveMessage(warning)).join('\n\n'),
+            duration: 15000,
+          }
+        );
+      } else {
+        toast.success(t('downloaded'), { id: toastId });
+      }
+    } catch (error) {
+      logger.error('Failed to download project:', error);
+      toast.error(t('downloadFailed'), { id: toastId });
+    }
+  };
+
   const handleDelete = async (path: string, type: 'file' | 'directory') => {
-    if (!confirm(`Delete ${type} "${path}"?`)) return;
+    if (!confirm(t('confirmDelete', { type, path }))) return;
 
     try {
       if (type === 'file') {
@@ -367,58 +458,6 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
     }
   };
 
-  // Walk a dropped DataTransfer entry, yielding a flat list of {file, path}
-  // pairs where `path` preserves the dropped folder structure under parentPath.
-  // Uses the webkit entry API (FileSystemEntry) which is the only way to
-  // recurse into dropped directories — item.getAsFile() on a folder returns a
-  // zero-byte File with the folder's name (which is what caused the
-  // "file type not supported: background" error when dropping a folder).
-  const collectEntryFiles = async (
-    entry: any,
-    parentPath: string
-  ): Promise<Array<{ file: File; path: string }>> => {
-    const joinPath = (dir: string, name: string) =>
-      dir === '/' ? `/${name}` : `${dir}/${name}`;
-
-    if (entry?.isFile) {
-      const file: File = await new Promise((resolve, reject) =>
-        entry.file(resolve, reject)
-      );
-      return [{ file, path: joinPath(parentPath, entry.name) }];
-    }
-    if (entry?.isDirectory) {
-      const myPath = joinPath(parentPath, entry.name);
-      const reader = entry.createReader();
-      const results: Array<{ file: File; path: string }> = [];
-      // readEntries may return in batches — loop until empty.
-      while (true) {
-        const batch: any[] = await new Promise((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        if (!batch.length) break;
-        for (const child of batch) {
-          const sub = await collectEntryFiles(child, myPath);
-          results.push(...sub);
-        }
-      }
-      return results;
-    }
-    return [];
-  };
-
-  // Ensure every ancestor directory in `path` exists. VFS.createFile only
-  // creates the immediate parent via updateFileTree, which leaves gaps for
-  // deeply nested uploads like /a/b/c/file.png when /a and /a/b don't exist.
-  const ensureAncestorDirs = async (filePath: string) => {
-    const parts = filePath.split('/').filter(Boolean);
-    parts.pop(); // drop file name
-    let acc = '';
-    for (const part of parts) {
-      acc += '/' + part;
-      await vfs.createDirectory(projectId, acc);
-    }
-  };
-
   const handleFileDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -442,6 +481,12 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
           const file = item.getAsFile();
           if (file) collected.push({ file, path: `/${file.name}` });
         }
+      }
+
+      // A dropped zip is an archive to import, not a file to keep.
+      if (!hasFolder && collected.length === 1 && /\.zip$/i.test(collected[0].file.name)) {
+        openImport({ kind: 'zip', file: collected[0].file });
+        return;
       }
 
       if (hasFolder) {
@@ -491,7 +536,7 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
             skipReload: true,
           });
           if (result === 'ok') uploaded++;
-          else if (result === 'unsupported' || result === 'too-large') skipped++;
+          else if (result === 'too-large') skipped++;
           else failed++;
           toast.loading(renderProgress(uploaded + skipped + failed, dirsDone), { id: toastId });
         }
@@ -500,16 +545,16 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
         await loadFiles();
 
         const parts: string[] = [];
-        if (uploaded) parts.push(`${uploaded} file${uploaded === 1 ? '' : 's'}`);
-        if (totalDirs) parts.push(`${totalDirs} folder${totalDirs === 1 ? '' : 's'}`);
-        if (skipped) parts.push(`${skipped} skipped`);
-        if (failed) parts.push(`${failed} failed`);
+        if (uploaded) parts.push(t('uploadedFiles', { count: uploaded }));
+        if (totalDirs) parts.push(t('uploadedFolders', { count: totalDirs }));
+        if (skipped) parts.push(t('uploadSkipped', { count: skipped }));
+        if (failed) parts.push(t('uploadFailedCount', { count: failed }));
         if (uploaded === 0 && failed === 0 && skipped === 0) {
-          toast.error('No supported files found in folder', { id: toastId });
+          toast.error(t('noSupportedFiles'), { id: toastId });
         } else if (failed > 0) {
-          toast.error(`Uploaded ${parts.join(' · ')}`, { id: toastId });
+          toast.error(t('uploadedSummary', { parts: parts.join(' · ') }), { id: toastId });
         } else {
-          toast.success(`Uploaded ${parts.join(' · ')}`, { id: toastId });
+          toast.success(t('uploadedSummary', { parts: parts.join(' · ') }), { id: toastId });
         }
       } else {
         for (const { file, path } of collected) {
@@ -521,81 +566,39 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
     }
   };
 
+  /** uploadFileToProject, bound to this project and tree's refresh. */
   const uploadFile = async (
     file: File,
     targetDir: string | undefined,
-    options?: { explicitPath?: string; silent?: boolean; skipReload?: boolean }
-  ): Promise<'ok' | 'unsupported' | 'too-large' | 'error'> => {
-    const silent = options?.silent === true;
-    const skipReload = options?.skipReload === true;
-    if (!isFileSupported(file.name)) {
-      if (!silent) toast.error(`File type not supported: ${file.name}`);
-      return 'unsupported';
-    }
+    options?: UploadFileOptions
+  ): Promise<UploadOutcome> =>
+    uploadFileToProject(projectId, file, targetDir, { ...options, onReload: loadFiles });
 
-    const fileType = getFileTypeFromPath(file.name);
-    const sizeLimit = FILE_SIZE_LIMITS[fileType];
-    if (file.size > sizeLimit) {
-      if (!silent) toast.error(`File too large: ${file.name}. Maximum size is ${Math.round(sizeLimit / 1024 / 1024)}MB`);
-      return 'too-large';
-    }
-
-    const filePath = options?.explicitPath
-      ?? (targetDir === '/' || !targetDir ? `/${file.name}` : `${targetDir}/${file.name}`);
-    const isLarge = file.size > 512 * 1024; // 512KB threshold
-
-    const doUpload = async () => {
-      let content: string | ArrayBuffer;
-
-      if (fileType === 'image' || fileType === 'video' || fileType === 'binary') {
-        content = await file.arrayBuffer();
-      } else {
-        content = await file.text();
-      }
-
-      await ensureAncestorDirs(filePath);
-      await vfs.createFile(projectId, filePath, content);
-      if (!skipReload) await loadFiles();
-    };
-
+  /** Re-reads the project row after import and hands it up so the workspace store stays current. */
+  const handleImportComplete = async () => {
+    await loadFiles();
     try {
-      if (isLarge) {
-        const sizeMB = (file.size / 1e6).toFixed(1);
-        await toast.promise(doUpload(), {
-          loading: `Uploading ${file.name} (${sizeMB} MB)…`,
-          success: silent ? null as unknown as string : `Uploaded ${file.name}`,
-          error: () => {
-            // Suppress toast — error is handled in the outer catch
-            return null as unknown as string;
-          },
-        });
-      } else {
-        await doUpload();
-        if (!silent) toast.success(`Uploaded ${file.name}`);
-      }
-      return 'ok';
-    } catch (error: any) {
-      if (error.message?.includes('already exists')) {
-        if (silent) {
-          // Folder upload: don't prompt, skip duplicates silently.
-          return 'error';
-        }
-        if (confirm(`File "${file.name}" already exists. Overwrite?`)) {
-          try {
-            await vfs.deleteFile(projectId, filePath);
-            return await uploadFile(file, targetDir, options);
-          } catch (deleteError) {
-            logger.error('Failed to overwrite file:', deleteError);
-            toast.error('Failed to overwrite file');
-            return 'error';
-          }
-        }
-        return 'error';
-      }
-      logger.error('Failed to upload file:', error);
-      if (!silent) toast.error(`Failed to upload ${file.name}: ${error.message}`);
-      return 'error';
+      const project = await vfs.getProject(projectId);
+      setProjectName(project.name);
+      onProjectUpdate?.(project);
+    } catch (error) {
+      // The import itself succeeded; only the settings hand-off did not.
+      logger.error('Failed to re-read the project after an import:', error);
     }
+  };
+
+  /** Reports the upload outcome to the import dialog. Quiet, to avoid double toasts. */
+  const handleKeepArchiveAsFile = async (file: File) => {
+    const outcome = await uploadFile(file, '/', { quiet: true });
+    if (outcome === 'ok') return;
+    if (outcome === 'too-large') {
+      const limitMb = Math.round(FILE_SIZE_LIMITS[getFileTypeFromPath(file.name)] / 1024 / 1024);
+      throw new Error(t('tooLargeAsFile', { name: file.name, limit: limitMb }));
+    }
+    if (outcome === 'cancelled') {
+      throw new Error(t('alreadyExistsKept', { name: file.name }));
+    }
+    throw new Error(t('couldNotAddAsFile', { name: file.name }));
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -639,13 +642,17 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
   };
 
   const handleItemDrop = async (e: React.DragEvent, targetItem: FileTreeItem | null) => {
-    e.preventDefault();
-    e.stopPropagation();
-    
+    // Nothing is being dragged from inside the tree, so this is a drop from the desktop. Let it
+    // bubble to the panel's own handler, which uploads at the root (or opens the importer for a
+    // zip). Calling preventDefault/stopPropagation before this check swallowed such a drop
+    // entirely whenever it landed on a folder row: no upload, no import, no message.
     if (!draggedItem) {
       setDropTarget(null);
       return;
     }
+
+    e.preventDefault();
+    e.stopPropagation();
 
     if (targetItem && draggedItem.path === targetItem.path) {
       setDropTarget(null);
@@ -659,7 +666,7 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
       const targetDirPath = targetDir.endsWith('/') ? targetDir : targetDir + '/';
       
       if (targetDirPath.startsWith(draggedDirPath)) {
-        toast.error('Cannot move a folder into itself');
+        toast.error(t('cannotMoveIntoItself'));
         setDropTarget(null);
         return;
       }
@@ -675,10 +682,10 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
         await vfs.moveFile(projectId, draggedItem.path, newPath);
       }
       await loadFiles();
-      toast.success(`Moved ${draggedItem.name} to ${targetDir === '/' ? 'root' : targetDir}`);
+      toast.success(t('movedTo', { name: draggedItem.name, target: targetDir === '/' ? t('rootFolder') : targetDir }));
     } catch (error: any) {
       logger.error('Failed to move item:', error);
-      toast.error(`Failed to move: ${error.message}`);
+      toast.error(t('moveFailed', { message: error.message }));
     }
     
     setDropTarget(null);
@@ -783,10 +790,10 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
             ) : (
               <span className={cn("text-sm flex-1", (isTransient || isGenerated || isHiddenDotFile) && "italic text-muted-foreground")}>
                 {item.name}
-                {isTransient && <span className="text-xs text-muted-foreground ml-1">(read-only)</span>}
-                {isGenerated && <span className="text-xs text-muted-foreground ml-1">(generated)</span>}
-                {item.path === (entryPoint || '/index.html') && <span className="text-xs text-emerald-500 ml-1">(entry)</span>}
-                {item.name === '.PROMPT.md' && <span className="text-xs text-amber-500 ml-1">(AI prompt)</span>}
+                {isTransient && <span className="text-xs text-muted-foreground ml-1">{t('readOnly')}</span>}
+                {isGenerated && <span className="text-xs text-muted-foreground ml-1">{t('generated')}</span>}
+                {item.path === (entryPoint || '/index.html') && <span className="text-xs text-emerald-500 ml-1">{t('entry')}</span>}
+                {item.name === '.PROMPT.md' && <span className="text-xs text-amber-500 ml-1">{t('aiPrompt')}</span>}
               </span>
             )}
             </div>
@@ -799,22 +806,22 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
                 <>
                   <ContextMenuItem onClick={() => handleCreateFile(item.path)}>
                     <File className="mr-2 h-4 w-4" />
-                    New File
+                    {t('newFile')}
                   </ContextMenuItem>
                   <ContextMenuItem onClick={() => handleCreateDirectory(item.path)}>
                     <Folder className="mr-2 h-4 w-4" />
-                    New Folder
+                    {t('newFolder')}
                   </ContextMenuItem>
                   <ContextMenuItem onClick={() => fileInputRef.current?.click()}>
                     <Upload className="mr-2 h-4 w-4" />
-                    Upload Files
+                    {t('uploadFiles')}
                   </ContextMenuItem>
                 </>
               )}
               {item.type === 'file' && onSetEntryPoint && item.path !== (entryPoint || '/index.html') && (
                 <ContextMenuItem onClick={() => onSetEntryPoint(item.path)}>
                   <Home className="mr-2 h-4 w-4" />
-                  Set as Entry Point
+                  {t('setAsEntryPoint')}
                 </ContextMenuItem>
               )}
               {item.type === 'file' && (item.path.endsWith('.py') || item.path.endsWith('.lua')) && (
@@ -822,20 +829,20 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
                   window.dispatchEvent(new CustomEvent('runInConsole', { detail: { path: item.path } }));
                 }}>
                   <Play className="mr-2 h-4 w-4" />
-                  Run in Console
+                  {t('runInConsole')}
                 </ContextMenuItem>
               )}
               <ContextMenuItem onClick={() => {
                 setRenamingPath(item.path);
                 setNewName(item.name);
               }}>
-                Rename
+                {t('rename')}
               </ContextMenuItem>
               <ContextMenuItem
                 onClick={() => handleDelete(item.path, item.type)}
                 className="text-destructive"
               >
-                Delete
+                {tc('actions.delete')}
               </ContextMenuItem>
             </>
           )}
@@ -843,14 +850,14 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
           {isTransient && (
             <ContextMenuItem disabled>
               <Eye className="mr-2 h-4 w-4" />
-              Read-only {isServerContext ? 'server context' : 'skill'}
+              {t('readOnlyKind', { kind: isServerContext ? 'server' : 'skill' })}
             </ContextMenuItem>
           )}
           {/* For generated files, show a generated indicator */}
           {isGenerated && (
             <ContextMenuItem disabled>
               <Eye className="mr-2 h-4 w-4" />
-              Generated build output
+              {t('generatedOutput')}
             </ContextMenuItem>
           )}
           </ContextMenuContent>
@@ -886,9 +893,23 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
           }
         }}
       />
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".zip"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          // Cleared first so picking the same file twice still fires a change event.
+          if (importInputRef.current) {
+            importInputRef.current.value = '';
+          }
+          if (file) openImport({ kind: 'zip', file });
+        }}
+      />
       <PanelHeader
         icon={FolderTree}
-        title="File Explorer"
+        title={tw('tabs.fileExplorer')}
         color="var(--button-files-active)"
         onClose={onClose}
         panelKey="files"
@@ -899,31 +920,64 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
               variant="ghost"
               className="h-6 rounded-full border border-border/60 bg-muted/50 px-2.5 gap-1.5 md:h-5 md:w-5 md:px-0 md:border-0 md:bg-transparent md:rounded-md"
               onClick={() => fileInputRef.current?.click()}
-              title="Upload files"
+              title={t('uploadFiles')}
             >
               <Upload className="h-2.5 w-2.5 md:h-3 md:w-3" />
-              <span className="text-xs md:hidden">Upload</span>
+              <span className="text-xs md:hidden">{t('upload')}</span>
             </Button>
             <Button
               size="sm"
               variant="ghost"
               className="h-6 rounded-full border border-border/60 bg-muted/50 px-2.5 gap-1.5 md:h-5 md:w-5 md:px-0 md:border-0 md:bg-transparent md:rounded-md"
               onClick={() => handleCreateFile('/')}
-              title="New file"
+              title={t('newFile')}
             >
               <File className="h-2.5 w-2.5 md:h-3 md:w-3" />
-              <span className="text-xs md:hidden">New file</span>
+              <span className="text-xs md:hidden">{t('newFile')}</span>
             </Button>
             <Button
               size="sm"
               variant="ghost"
               className="h-6 rounded-full border border-border/60 bg-muted/50 px-2.5 gap-1.5 md:h-5 md:w-5 md:px-0 md:border-0 md:bg-transparent md:rounded-md"
               onClick={() => handleCreateDirectory('/')}
-              title="New folder"
+              title={t('newFolder')}
             >
               <Folder className="h-2.5 w-2.5 md:h-3 md:w-3" />
-              <span className="text-xs md:hidden">New folder</span>
+              <span className="text-xs md:hidden">{t('newFolder')}</span>
             </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 rounded-full border border-border/60 bg-muted/50 px-2.5 gap-1.5 md:h-5 md:w-5 md:px-0 md:border-0 md:bg-transparent md:rounded-md"
+              onClick={handleDownloadProject}
+              title={t('downloadProject')}
+            >
+              <Download className="h-2.5 w-2.5 md:h-3 md:w-3" />
+              <span className="text-xs md:hidden">{tc('actions.download')}</span>
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 rounded-full border border-border/60 bg-muted/50 px-2.5 gap-1.5 md:h-5 md:w-5 md:px-0 md:border-0 md:bg-transparent md:rounded-md"
+                  title={t('importIntoProject')}
+                >
+                  <Import className="h-2.5 w-2.5 md:h-3 md:w-3" />
+                  <span className="text-xs md:hidden">{tc('actions.import')}</span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onClick={() => importInputRef.current?.click()}>
+                  <FileArchive className="h-4 w-4 mr-2" />
+                  {tp('fromFile')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => pickFolderSource(openImport)}>
+                  <FolderOpen className="h-4 w-4 mr-2" />
+                  {tp('fromFolder')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </>
         }
       />
@@ -951,7 +1005,7 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
               <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                 <div className="bg-blue-500/20 border-2 border-dashed border-blue-500 rounded-lg p-8">
                   <Upload className="h-12 w-12 text-blue-500 mx-auto mb-2" />
-                  <p className="text-sm text-blue-600">Drop files here to upload</p>
+                  <p className="text-sm text-blue-600">{t('dropFiles')}</p>
                 </div>
               </div>
             )}
@@ -960,8 +1014,8 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
                 <div className="text-center space-y-3">
                   <Folder className="h-12 w-12 mx-auto opacity-50 text-muted-foreground" />
                   <div className="space-y-1">
-                    <p className="text-base font-medium text-foreground">No files yet</p>
-                    <p className="text-sm text-muted-foreground">Create your first file to get started</p>
+                    <p className="text-base font-medium text-foreground">{t('noFiles')}</p>
+                    <p className="text-sm text-muted-foreground">{t('createFirstFile')}</p>
                   </div>
                 </div>
               </div>
@@ -975,27 +1029,39 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
         <ContextMenuContent>
           <ContextMenuItem onClick={() => handleCreateFile('/')}>
             <File className="mr-2 h-4 w-4" />
-            New File
+            {t('newFile')}
           </ContextMenuItem>
           <ContextMenuItem onClick={() => handleCreateDirectory('/')}>
             <Folder className="mr-2 h-4 w-4" />
-            New Folder
+            {t('newFolder')}
           </ContextMenuItem>
           <ContextMenuItem onClick={() => fileInputRef.current?.click()}>
             <Upload className="mr-2 h-4 w-4" />
-            Upload Files
+            {t('uploadFiles')}
+          </ContextMenuItem>
+          <ContextMenuItem onClick={handleDownloadProject}>
+            <Download className="mr-2 h-4 w-4" />
+            {t('downloadProject')}
+          </ContextMenuItem>
+          <ContextMenuItem onClick={() => importInputRef.current?.click()}>
+            <Import className="mr-2 h-4 w-4" />
+            {t('importFromFile')}
+          </ContextMenuItem>
+          <ContextMenuItem onClick={() => pickFolderSource(openImport)}>
+            <Import className="mr-2 h-4 w-4" />
+            {t('importFromFolder')}
           </ContextMenuItem>
           <ContextMenuItem onClick={() => setShowHidden(!showHidden)}>
             {showHidden ? <EyeOff className="mr-2 h-4 w-4" /> : <Eye className="mr-2 h-4 w-4" />}
-            {showHidden ? 'Hide Hidden Files' : 'Show Hidden Files'}
+            {showHidden ? t('hideHiddenFiles') : t('showHiddenFiles')}
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
       {/* Missing .PROMPT.md notification */}
       {onAddPromptFile && !promptDismissed && files.length > 0 && !files.some(f => f.path === '/.PROMPT.md') && (
         <div className="mx-2 mb-2 p-2 rounded-md border border-amber-500/30 bg-amber-500/5 text-xs">
-          <p className="text-amber-600 dark:text-amber-400 mb-1.5">No .PROMPT.md found</p>
-          <p className="text-muted-foreground mb-2">Add the default website prompt?</p>
+          <p className="text-amber-600 dark:text-amber-400 mb-1.5">{t('noPromptFound')}</p>
+          <p className="text-muted-foreground mb-2">{t('addDefaultPrompt')}</p>
           <div className="flex gap-2">
             <Button
               size="sm"
@@ -1003,7 +1069,7 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
               className="h-6 text-xs px-2"
               onClick={onAddPromptFile}
             >
-              Add
+              {tc('actions.add')}
             </Button>
             <Button
               size="sm"
@@ -1014,7 +1080,7 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
                 localStorage.setItem(`osw-prompt-dismissed-${projectId}`, 'true');
               }}
             >
-              Dismiss
+              {tc('actions.dismiss')}
             </Button>
           </div>
         </div>
@@ -1030,22 +1096,35 @@ export function FileExplorer({ projectId, onFileSelect, onClose, entryPoint, onS
               className="shrink-0 w-full flex items-center gap-1.5 px-3 py-1.5 border-t border-border text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
             >
               {showHidden ? (
-                <><EyeOff className="h-3 w-3 shrink-0" />Hide hidden files</>
+                <><EyeOff className="h-3 w-3 shrink-0" />{t('hideHidden')}</>
               ) : (
                 <><Eye className="h-3 w-3 shrink-0" />{(() => {
                   const parts: string[] = [];
-                  if (hiddenFileCount > 0) parts.push(`${hiddenFileCount} ${hiddenFileCount === 1 ? 'file' : 'files'}`);
-                  if (hiddenFolderCount > 0) parts.push(`${hiddenFolderCount} ${hiddenFolderCount === 1 ? 'folder' : 'folders'}`);
-                  return parts.join(', ') + ' hidden';
+                  if (hiddenFileCount > 0) parts.push(t('hiddenFiles', { count: hiddenFileCount }));
+                  if (hiddenFolderCount > 0) parts.push(t('hiddenFolders', { count: hiddenFolderCount }));
+                  return t('hiddenSummary', { parts: parts.join(', ') });
                 })()}</>
               )}
             </button>
           </TooltipTrigger>
           <TooltipContent side="top" className="max-w-[240px] text-xs">
-            Files starting with . are excluded from deployments and ZIP exports, but included in backups and templates.
+            {t('dotFilesNote')}
           </TooltipContent>
         </Tooltip>
       )}
+
+      {/* Imports into the project this explorer is showing — the only path that can overwrite. */}
+      <ImportDialog
+        open={importOpen}
+        onOpenChange={setImportOpen}
+        source={importSource}
+        target={{ kind: 'existing-project', projectId }}
+        projectName={projectName || undefined}
+        onComplete={handleImportComplete}
+        // Dropping a zip opens the preview, so the escape hatch has to be offered there too —
+        // otherwise keeping it as a plain asset means closing this and going via Upload files.
+        onKeepAsFile={handleKeepArchiveAsFile}
+      />
     </div>
   );
 }

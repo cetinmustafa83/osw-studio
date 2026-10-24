@@ -1,6 +1,17 @@
 import { getActiveVFS } from './index';
 import { logger } from '@/lib/utils';
 import { compressToUTF16, decompressFromUTF16 } from 'lz-string';
+import {
+  captureBackend,
+  isEmptyPreview,
+  previewBackendRestore,
+  restoreBackend,
+  type BackendRestorePreview,
+  type CheckpointBackendSnapshot,
+} from './checkpoint-backend';
+
+export { isEmptyPreview };
+export type { BackendRestorePreview, CheckpointBackendSnapshot };
 
 export type CheckpointKind = 'auto' | 'manual';
 
@@ -10,17 +21,33 @@ interface CheckpointFileContent {
   encoding?: 'base64';
 }
 
+/**
+ * A checkpoint the app names itself, as a key the checkpoint panel translates. `description` keeps
+ * the English beside it: older checkpoints have only that, and it is what logs and the agent see.
+ */
+export interface CheckpointLabel {
+  key: 'projectOpened' | 'preGeneration' | 'afterServerGeneration' | 'preSyncPull' | 'beforeImport' | 'manualSave' | 'afterPrompt' | 'afterFailure';
+  values?: Record<string, string>;
+}
+
 // Full checkpoint with file contents (only used during create/restore)
 export interface Checkpoint {
   id: string;
   timestamp: string;
   description: string;
+  label?: CheckpointLabel;
   files: Map<string, string | CheckpointFileContent>;
   directories: Set<string>;
   projectId: string;
   kind: CheckpointKind;
   pinned?: boolean;
   baseRevisionId?: string | null;
+  /**
+   * Backend records and covered project settings. Absent on checkpoints written before this
+   * existed, and on any created while the adapter could not list backend records — in both cases
+   * a restore leaves the project's backend alone rather than treating "nothing" as "empty".
+   */
+  backend?: CheckpointBackendSnapshot;
 }
 
 // Lightweight metadata for listing (kept in RAM)
@@ -28,6 +55,7 @@ export interface CheckpointMetadata {
   id: string;
   timestamp: string;
   description: string;
+  label?: CheckpointLabel;
   projectId: string;
   kind: CheckpointKind;
   pinned?: boolean;
@@ -39,32 +67,39 @@ interface StoredCheckpoint {
   id: string;
   timestamp: string;
   description: string;
+  label?: CheckpointLabel;
   files: [string, string | CheckpointFileContent][];
   directories: string[];
   projectId: string;
   kind?: CheckpointKind;
   pinned?: boolean;
   baseRevisionId?: string | null;
+  backend?: CheckpointBackendSnapshot;
 }
 
-// Compressed checkpoint format — lz-string UTF-16 encoded files+directories
+// Compressed checkpoint format — lz-string UTF-16 encoded files+directories+backend
 interface StoredCheckpointCompressed {
   id: string;
   timestamp: string;
   description: string;
+  label?: CheckpointLabel;
   projectId: string;
   kind?: CheckpointKind;
   pinned?: boolean;
   baseRevisionId?: string | null;
   compressed: true;
-  compressedData: string; // lz-string UTF-16 compressed JSON of { files, directories }
+  compressedData: string; // lz-string UTF-16 compressed JSON of { files, directories, backend }
 }
 
 type StoredCheckpointAny = StoredCheckpoint | StoredCheckpointCompressed;
 
 interface CreateCheckpointOptions {
   kind?: CheckpointKind;
+  /** Set when the app names the checkpoint itself, so the panel can word it in the viewer's language. */
+  label?: CheckpointLabel;
   baseRevisionId?: string | null;
+  /** Set at create so prune cannot eat a user save before a later pin. */
+  pinned?: boolean;
 }
 
 const MAX_UNPINNED_PER_PROJECT = 5;
@@ -145,6 +180,7 @@ class CheckpointManager {
             id: stored.id,
             timestamp: stored.timestamp,
             description: stored.description,
+            label: stored.label,
             projectId: stored.projectId,
             kind: stored.kind || 'auto',
             pinned: stored.pinned ?? false,
@@ -182,6 +218,7 @@ class CheckpointManager {
 
         let files: Map<string, string | CheckpointFileContent>;
         let directories: Set<string>;
+        let backend: CheckpointBackendSnapshot | undefined;
 
         if ('compressed' in stored && stored.compressed) {
           // Compressed format — decompress lz-string UTF-16
@@ -194,23 +231,27 @@ class CheckpointManager {
           const parsed = JSON.parse(json);
           files = new Map(parsed.files);
           directories = new Set(parsed.directories);
+          backend = parsed.backend;
         } else {
           // Legacy uncompressed format
           const legacy = stored as StoredCheckpoint;
           files = new Map(legacy.files);
           directories = new Set(legacy.directories);
+          backend = legacy.backend;
         }
 
         const checkpoint: Checkpoint = {
           id: stored.id,
           timestamp: stored.timestamp,
           description: stored.description,
+          label: stored.label,
           projectId: stored.projectId,
           kind: stored.kind || 'auto',
           pinned: stored.pinned ?? false,
           baseRevisionId: stored.baseRevisionId ?? null,
           files,
-          directories
+          directories,
+          backend
         };
         resolve(checkpoint);
       };
@@ -233,7 +274,8 @@ class CheckpointManager {
     try {
       const payload = JSON.stringify({
         files: Array.from(checkpoint.files.entries()),
-        directories: Array.from(checkpoint.directories)
+        directories: Array.from(checkpoint.directories),
+        backend: checkpoint.backend
       });
       const compressedData = compressToUTF16(payload);
 
@@ -241,6 +283,7 @@ class CheckpointManager {
         id: checkpoint.id,
         timestamp: checkpoint.timestamp,
         description: checkpoint.description,
+        label: checkpoint.label,
         projectId: checkpoint.projectId,
         kind: checkpoint.kind,
         pinned: checkpoint.pinned ?? false,
@@ -351,24 +394,30 @@ class CheckpointManager {
       }
     }
 
+    const pinned = options.pinned === true;
+
     const checkpoint: Checkpoint = {
       id: `cp_${Date.now()}_${cpCounter++}`,
       timestamp: new Date().toISOString(),
       description,
+      label: options.label,
       files: fileContents,
       directories,
       projectId,
       kind: options.kind || 'auto',
-      baseRevisionId: options.baseRevisionId ?? null
+      pinned,
+      baseRevisionId: options.baseRevisionId ?? null,
+      backend: await captureBackend(activeVFS, projectId)
     };
 
     const metadata: CheckpointMetadata = {
       id: checkpoint.id,
       timestamp: checkpoint.timestamp,
       description: checkpoint.description,
+      label: checkpoint.label,
       projectId: checkpoint.projectId,
       kind: checkpoint.kind,
-      pinned: false,
+      pinned,
       baseRevisionId: checkpoint.baseRevisionId
     };
     this.checkpointMetadata.set(checkpoint.id, metadata);
@@ -399,9 +448,79 @@ class CheckpointManager {
   }
   
   /**
-   * Restore project to a checkpoint
+   * What restoring this checkpoint would do to the project's stored secret values.
+   *
+   * Returns null when the checkpoint is missing or predates backend coverage, which callers read
+   * as "nothing to warn about". `isEmptyPreview` distinguishes a restore that touches no secret
+   * from one that has not been checked.
    */
-  async restoreCheckpoint(checkpointId: string): Promise<boolean> {
+  async previewRestore(checkpointId: string): Promise<BackendRestorePreview | null> {
+    await this.initDB();
+
+    const loaded = await this.loadBackendFromDB(checkpointId);
+    if (!loaded) return null;
+
+    const activeVFS = getActiveVFS();
+    await activeVFS.init();
+
+    try {
+      return await previewBackendRestore(activeVFS, loaded.backend, loaded.projectId);
+    } catch (error) {
+      logger.error('[Checkpoint] Failed to preview restore', error);
+      return null;
+    }
+  }
+
+  /**
+   * Read only the backend half of a stored checkpoint.
+   *
+   * A preview runs on the way to a restore that loads the same record again, so it skips
+   * rebuilding the file Map and directory Set it has no use for. The payload still has to be
+   * decompressed to reach the backend snapshot; caching it between the two reads would avoid that
+   * too, and a stale cache on the path that overwrites the project is not worth the milliseconds.
+   */
+  private async loadBackendFromDB(
+    checkpointId: string
+  ): Promise<{ backend: CheckpointBackendSnapshot; projectId: string } | null> {
+    return new Promise((resolve, reject) => {
+      const db = this.getDB();
+      const request = db.transaction([this.storeName], 'readonly').objectStore(this.storeName).get(checkpointId);
+
+      request.onsuccess = () => {
+        const stored = request.result as StoredCheckpointAny | undefined;
+        if (!stored) {
+          resolve(null);
+          return;
+        }
+
+        let backend: CheckpointBackendSnapshot | undefined;
+        if ('compressed' in stored && stored.compressed) {
+          const json = decompressFromUTF16(stored.compressedData);
+          backend = json ? JSON.parse(json).backend : undefined;
+        } else {
+          backend = (stored as StoredCheckpoint).backend;
+        }
+
+        resolve(backend ? { backend, projectId: stored.projectId } : null);
+      };
+
+      request.onerror = () => {
+        logger.error('Failed to load checkpoint from DB');
+        reject(request.error);
+      };
+    });
+  }
+
+  /**
+   * Restore project to a checkpoint.
+   *
+   * `options.backend` opts out of restoring backend records and settings. Discard
+   * (`saveManager.restoreLastSaved`) uses that so gallery backend edits are not rolled back.
+   */
+  async restoreCheckpoint(
+    checkpointId: string,
+    options: { backend?: boolean } = {}
+  ): Promise<boolean> {
     // Defensive check: ensure checkpointId is a string
     if (typeof checkpointId !== 'string') {
       logger.error('[Checkpoint] Invalid checkpoint ID type:', typeof checkpointId, checkpointId);
@@ -493,6 +612,12 @@ class CheckpointManager {
         } else {
           await activeVFS.createFile(checkpoint.projectId, path, actualContent, { silent: true });
         }
+      }
+
+      // After the files, so a restored edge function and the code that calls it land together,
+      // and so a backend failure cannot leave the file half half-written.
+      if (checkpoint.backend && options.backend !== false) {
+        await restoreBackend(activeVFS, checkpoint.backend, checkpoint.projectId);
       }
 
       if (typeof window !== 'undefined') {

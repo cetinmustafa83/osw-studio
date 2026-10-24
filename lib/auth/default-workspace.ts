@@ -20,7 +20,6 @@ import {
   setDefaultWorkspace,
   getUserDefaultWorkspace,
   getUserById,
-  updateWorkspace,
   getWorkspaceById,
   getDeploymentBySlug,
 } from './system-database';
@@ -77,13 +76,7 @@ export async function ensureDefaultWorkspace(userId: string): Promise<string> {
     `).run(userId, `${userId}@localhost`, hash, userId === 'desktop' ? 'Desktop' : 'Admin');
   }
 
-  // Create default workspace with high limits for admin/desktop
   const workspaceId = createWorkspace(DEFAULT_WORKSPACE_NAME, userId);
-  updateWorkspace(workspaceId, {
-    max_projects: 9999,
-    max_deployments: 9999,
-    max_storage_mb: 99999,
-  });
   setDefaultWorkspace(userId, workspaceId);
 
   // Migrate legacy data on standalone instances
@@ -284,37 +277,118 @@ export function repairWorkspace(workspaceId: string): RepairResult {
   }
 
   // 3. Ensure all deployments in workspace DB are registered in deployment_routing
-  if (fs.existsSync(workspaceDbPath)) {
-    try {
-      const db = openReadonlyDb(workspaceDbPath);
-      const tableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='deployments'").get();
-      if (tableExists) {
-        const deployments = db.prepare('SELECT id, slug FROM deployments').all() as { id: string; slug: string | null }[];
-        db.close();
-
-        const sysDb = getSystemDatabase();
-        for (const deployment of deployments) {
-          const existing = sysDb.prepare('SELECT deployment_id FROM deployment_routing WHERE deployment_id = ?')
-            .get(deployment.id);
-          if (!existing) {
-            // Assign a slug so the deployment gets a subdomain route — Caddy
-            // generation skips routing rows without one. Prefer the deployment's
-            // own slug; generate a unique one only if it lacks it.
-            const slug = deployment.slug || generateUniqueSlug(s => !!getDeploymentBySlug(s));
-            sysDb.prepare(`
-              INSERT OR IGNORE INTO deployment_routing (deployment_id, workspace_id, slug)
-              VALUES (?, ?, ?)
-            `).run(deployment.id, workspaceId, slug);
-            result.deploymentRoutesCreated++;
-          }
-        }
-      } else {
-        db.close();
-      }
-    } catch (err) {
-      result.errors.push(`Failed to repair deployment routes: ${err}`);
-    }
+  try {
+    result.deploymentRoutesCreated = backfillDeploymentRoutes(workspaceId);
+  } catch (err) {
+    result.errors.push(`Failed to repair deployment routes: ${err}`);
   }
 
   return result;
+}
+
+/**
+ * Register every deployment in a workspace's database that has no deployment_routing row yet,
+ * returning how many rows were created.
+ *
+ * Deployments created before routing rows were written at creation time have none. They live in
+ * the workspace database, but resolveDeployment only tries the workspace the routing table names
+ * and then the default data/osws.sqlite — so an unrouted workspace deployment is in neither, and
+ * every route that carries only a deployment id (analytics tracking, edge-function invocation,
+ * the scheduler, the owner's own review copy) behaves as if it does not exist.
+ *
+ * Never rewrites an existing row: a later publish may have set a slug or custom domain on it.
+ * Cheap enough to run on every boot — one read-only query per workspace, then nothing.
+ *
+ * A deployment id that appears in more than one workspace database is skipped, and that case is
+ * real rather than theoretical: `migrateLegacyData` copies the whole of a legacy data/osws.sqlite
+ * into each workspace created on the box, so two workspaces on an upgraded instance hold the same
+ * deployment ids. deployment_routing has room for one owner, and choosing between them here means
+ * choosing by whatever order listWorkspaces happens to return — which is created_at DESC, so the
+ * newest workspace silently takes deployments the older one has been publishing for months, and
+ * the older one gets 'Deployment is owned by another workspace' from then on. Leaving an ambiguous
+ * id unrouted restores what happened before this backfill existed: the row is written by whichever
+ * workspace actually publishes.
+ */
+/**
+ * Deployment ids held by every workspace database except this one.
+ *
+ * Read directly rather than from deployment_routing: the duplicates this exists to catch are
+ * precisely the ones with no routing row yet.
+ */
+function deploymentIdsInOtherWorkspaces(exceptWorkspaceId: string): Set<string> {
+  const ids = new Set<string>();
+  const root = path.join(getDataDir(), 'workspaces');
+  if (!fs.existsSync(root)) return ids;
+
+  for (const entry of fs.readdirSync(root)) {
+    if (entry === exceptWorkspaceId) continue;
+    const dbPath = path.join(root, entry, 'osws.sqlite');
+    if (!fs.existsSync(dbPath)) continue;
+
+    try {
+      const db = openReadonlyDb(dbPath);
+      try {
+        const hasTable = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='deployments'")
+          .get();
+        if (hasTable) {
+          for (const row of db.prepare('SELECT id FROM deployments').all() as { id: string }[]) {
+            ids.add(row.id);
+          }
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      // An unreadable neighbour cannot prove a duplicate either way. Skipping it keeps the backfill
+      // working on the rest rather than failing the whole boot pass.
+    }
+  }
+
+  return ids;
+}
+
+export function backfillDeploymentRoutes(workspaceId: string): number {
+  const workspaceDbPath = path.join(getDataDir(), 'workspaces', workspaceId, 'osws.sqlite');
+  if (!fs.existsSync(workspaceDbPath)) return 0;
+
+  const db = openReadonlyDb(workspaceDbPath);
+  let deployments: { id: string; slug: string | null }[];
+  try {
+    const tableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='deployments'").get();
+    deployments = tableExists
+      ? db.prepare('SELECT id, slug FROM deployments').all() as { id: string; slug: string | null }[]
+      : [];
+  } finally {
+    db.close();
+  }
+
+  const claimedElsewhere = deploymentIdsInOtherWorkspaces(workspaceId);
+
+  const sysDb = getSystemDatabase();
+  let created = 0;
+  for (const deployment of deployments) {
+    const existing = sysDb.prepare('SELECT deployment_id FROM deployment_routing WHERE deployment_id = ?')
+      .get(deployment.id);
+    if (existing) continue;
+
+    if (claimedElsewhere.has(deployment.id)) {
+      console.warn(
+        `[DeploymentRoutes] ${deployment.id} exists in more than one workspace database; leaving it unrouted rather than assigning it to ${workspaceId}.`
+      );
+      continue;
+    }
+
+    // Assign a slug so the deployment gets a subdomain route — Caddy
+    // generation skips routing rows without one. Prefer the deployment's
+    // own slug; generate a unique one only if it lacks it.
+    const slug = deployment.slug || generateUniqueSlug(s => !!getDeploymentBySlug(s));
+    sysDb.prepare(`
+      INSERT OR IGNORE INTO deployment_routing (deployment_id, workspace_id, slug)
+      VALUES (?, ?, ?)
+    `).run(deployment.id, workspaceId, slug);
+    created++;
+  }
+
+  return created;
 }

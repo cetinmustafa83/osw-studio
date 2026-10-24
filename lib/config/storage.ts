@@ -65,9 +65,16 @@ export interface AppSettings {
     lastReset?: Date;
   };
   hasSeenAboutModal?: boolean;
-  hasSeenGuidedTour?: boolean;
   /** When true, the large-file-write pacing notice is permanently dismissed. */
   pacingNoticeDismissed?: boolean;
+  /** The first-visit offer of the guided tour has been shown in this browser. */
+  tourOffered?: boolean;
+  /** The empty-chat tip on how suggestions and the prompt work is done with: dismissed, or a message was sent. */
+  firstPromptTipDone?: boolean;
+  /** Set when the tour was finished, before the offer existed; read only, so those people are not offered it. */
+  hasSeenGuidedTour?: boolean;
+  /** Per-listing table/grid choice, keyed by page id (projects, templates, skills…). */
+  listViewModes?: Record<string, 'table' | 'grid'>;
   modelCache?: Partial<Record<ProviderId, ModelCacheEntry>>;
   modelPricing?: Partial<Record<ProviderId, Record<string, ProviderPricingEntry>>>;
   reasoningEnabled?: Record<string, boolean>;  // Per-model reasoning toggle (model ID -> enabled)
@@ -75,6 +82,8 @@ export interface AppSettings {
   compactionEnabled?: Partial<Record<ProviderId, boolean>>;
   /** Per-provider compaction limit override (tokens). Empty = automatic. */
   compactionLimits?: Partial<Record<ProviderId, number>>;
+  /** Context length (tokens) a local provider is loaded with. Empty = default. */
+  localContextLengths?: Partial<Record<ProviderId, number>>;
   codexAuth?: CodexAuthData;
   hfAuth?: HFAuthData;
   telemetryOptIn?: boolean;
@@ -93,6 +102,8 @@ export interface AppSettings {
   };
   /** Provider group ids collapsed in the model picker. */
   modelPickerCollapsed?: string[];
+  /** Intent group ids collapsed in the template picker. */
+  templatePickerCollapsed?: string[];
 }
 
 /**
@@ -149,12 +160,13 @@ class ConfigManager {
     localStorage.setItem(this.STORAGE_KEY, JSON.stringify(settings));
   }
 
-  hasSeenTour(): boolean {
-    return Boolean(this.getSettings().hasSeenGuidedTour);
+  /** The saved table/grid choice for a listing page, or null when the user has not picked one. */
+  getListViewMode(page: string): 'table' | 'grid' | null {
+    return this.getSettings().listViewModes?.[page] ?? null;
   }
 
-  setHasSeenTour(seen: boolean): void {
-    this.setSetting('hasSeenGuidedTour', seen);
+  setListViewMode(page: string, mode: 'table' | 'grid'): void {
+    this.setSetting('listViewModes', { ...this.getSettings().listViewModes, [page]: mode });
   }
 
   hasDismissedPacingNotice(): boolean {
@@ -163,6 +175,23 @@ class ConfigManager {
 
   setPacingNoticeDismissed(): void {
     this.setSetting('pacingNoticeDismissed', true);
+  }
+
+  hasOfferedTour(): boolean {
+    const settings = this.getSettings();
+    return settings.tourOffered === true || settings.hasSeenGuidedTour === true;
+  }
+
+  setTourOffered(): void {
+    this.setSetting('tourOffered', true);
+  }
+
+  isFirstPromptTipDone(): boolean {
+    return this.getSettings().firstPromptTipDone === true;
+  }
+
+  setFirstPromptTipDone(): void {
+    this.setSetting('firstPromptTipDone', true);
   }
 
   getApiKey(): string | null {
@@ -209,6 +238,16 @@ class ConfigManager {
   }
 
   getProviderApiKey(provider: ProviderId): string | null {
+    // An expired HuggingFace sign-in is dropped here, at the one place every request path reads
+    // the key, rather than sent to be refused. With the auth gone, Settings stops reading
+    // "Connected" and the chat footer's sign-in button appears on its own.
+    if (provider === 'huggingface' && this.isHFAuthExpired()) {
+      this.clearHFAuth();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('apiKeyUpdated', { detail: { provider: 'huggingface', hasKey: false } }));
+      }
+      return null;
+    }
     const settings = this.getSettings();
     if (settings.providerKeys?.[provider]) {
       return settings.providerKeys[provider];
@@ -475,6 +514,15 @@ class ConfigManager {
     return this.getSettings().hfAuth || null;
   }
 
+  /**
+   * Whether the stored HuggingFace OAuth token is past its expiry. Pasted tokens carry no
+   * `expires_at` and never expire here; HF's own 401 is the only signal for those.
+   */
+  isHFAuthExpired(): boolean {
+    const auth = this.getHFAuth();
+    return !!auth?.expires_at && Date.now() >= auth.expires_at;
+  }
+
   setHFAuth(auth: HFAuthData): void {
     this.setSetting('hfAuth', auth);
     // Also write access_token into providerKeys so getProviderApiKey() works
@@ -514,6 +562,17 @@ class ConfigManager {
       map[provider] = false;
     }
     this.setSetting('compactionEnabled', map);
+  }
+
+  getLocalContextLength(provider: ProviderId): number | undefined {
+    return this.getSettings().localContextLengths?.[provider];
+  }
+
+  setLocalContextLength(provider: ProviderId, length: number | undefined): void {
+    const lengths = { ...this.getSettings().localContextLengths };
+    if (length === undefined) delete lengths[provider];
+    else lengths[provider] = length;
+    this.setSetting('localContextLengths', lengths);
   }
 
   getCompactionLimit(provider: ProviderId): number | undefined {
@@ -621,14 +680,16 @@ class ConfigManager {
       this.emitModelConfigChanged();
     }
   }
-  deleteModelTemplate(id: string): void {
+  /** Server first in server mode: throws `ServerDeleteRefused` and keeps the template if refused. */
+  async deleteModelTemplate(id: string): Promise<void> {
     if (isBuiltInTemplateId(id)) return; // built-ins cannot be deleted
+    if (typeof window !== 'undefined') {
+      const { autoDeleteModelTemplate } = await import('@/lib/vfs/auto-sync');
+      await autoDeleteModelTemplate(id);
+    }
     const all = { ...(this.getSettings().modelTemplates || {}) };
     delete all[id];
     this.setSetting('modelTemplates', all);
-    if (typeof window !== 'undefined') {
-      import('@/lib/vfs/auto-sync').then(({ autoDeleteModelTemplate }) => autoDeleteModelTemplate(id)).catch((e) => logger.debug('[ConfigManager] model-template auto-delete trigger failed', e));
-    }
   }
   /** Store a template pulled from the server, preserving its server timestamp and marking it synced. */
   importModelTemplateFromServer(t: ModelTemplate): void {
@@ -758,6 +819,25 @@ class ConfigManager {
     this.setSetting('modelPickerCollapsed', [...set]);
   }
 
+  /**
+   * Which template sections are closed, or null if nobody has said yet.
+   *
+   * Null rather than an empty array because the two mean different things here: the picker starts
+   * some sections closed, and "I opened all of them" has to be distinguishable from "this is a
+   * first visit" or that choice would be undone on the next open.
+   */
+  getCollapsedTemplateGroups(): string[] | null {
+    return this.getSettings().templatePickerCollapsed ?? null;
+  }
+  /**
+   * Stores the whole set rather than one section at a time. Toggling one section has to be applied
+   * to what is currently on screen, which includes sections closed by default and never touched;
+   * reading the stored value here instead would drop those the first time anything was toggled.
+   */
+  setCollapsedTemplateGroups(groupIds: string[]): void {
+    this.setSetting('templatePickerCollapsed', [...groupIds]);
+  }
+
   // Custom provider management
   getCustomProviders(): Record<string, ProviderConfig> {
     return getCustomProviders();
@@ -774,11 +854,13 @@ class ConfigManager {
     }
   }
 
-  removeCustomProvider(id: string): void {
-    removeCustomProviderConfig(id);
+  /** Server first in server mode: throws `ServerDeleteRefused` and keeps the connection if refused. */
+  async removeCustomProvider(id: string): Promise<void> {
     if (typeof window !== 'undefined') {
-      import('@/lib/vfs/auto-sync').then(({ autoDeleteConnection }) => autoDeleteConnection(id)).catch((e) => logger.debug('[ConfigManager] connection auto-delete trigger failed', e));
+      const { autoDeleteConnection } = await import('@/lib/vfs/auto-sync');
+      await autoDeleteConnection(id);
     }
+    removeCustomProviderConfig(id);
   }
 
   generateCustomProviderId(base: string): string {
@@ -789,9 +871,10 @@ class ConfigManager {
     id: string,
     name: string,
     baseUrl: string,
-    apiKeyRequired: boolean
+    apiKeyRequired: boolean,
+    customHeaders?: Record<string, string>
   ): ProviderConfig {
-    return buildCustomProviderConfigHelper(id, name, baseUrl, apiKeyRequired);
+    return buildCustomProviderConfigHelper(id, name, baseUrl, apiKeyRequired, customHeaders);
   }
 }
 

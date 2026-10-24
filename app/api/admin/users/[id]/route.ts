@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, verifyInstanceApiKey } from '@/lib/auth/session';
 import { getUserById, updateUser, deactivateUser, listUserWorkspaces } from '@/lib/auth/system-database';
+import { hashPassword } from '@/lib/auth/passwords';
 
 
 export async function GET(
@@ -64,9 +65,24 @@ export async function PUT(
       return NextResponse.json({ error: 'User not found' }, { status: 404 });
     }
 
+    let passwordHash: string | undefined;
+    if (body.password) {
+      if (typeof body.password !== 'string' || body.password.length < 8) {
+        return NextResponse.json({ error: 'Password must be at least 8 characters' }, { status: 400 });
+      }
+      passwordHash = await hashPassword(body.password);
+    }
+
+    if (body.isAdmin !== undefined && id === session.userId) {
+      return NextResponse.json({ error: 'Cannot change your own admin status' }, { status: 400 });
+    }
+
     updateUser(id, {
       active: body.active !== undefined ? (body.active ? 1 : 0) : undefined,
       display_name: body.displayName,
+      password_hash: passwordHash,
+      is_admin: body.isAdmin !== undefined ? (body.isAdmin ? 1 : 0) : undefined,
+      studio_view: body.studioView !== undefined ? (body.studioView ? 1 : 0) : undefined,
     });
 
     return NextResponse.json({ success: true });

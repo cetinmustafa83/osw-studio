@@ -8,8 +8,12 @@
 import { logger } from '@/lib/utils';
 import { NextRequest, NextResponse } from 'next/server';
 import { getWorkspaceContext } from '@/lib/api/workspace-context';
+import { ensureDeploymentRoute } from '@/lib/auth/system-database';
 import { Deployment } from '@/lib/vfs/types';
+import { withPublicUrl } from '@/lib/api/deployment-url';
+import { toPublicDeployment } from '@/lib/api/deployment-public';
 import { v4 as uuidv4 } from 'uuid';
+import { openThreadCounts } from '@/lib/review/open-thread-counts';
 
 export async function GET(
   _request: NextRequest,
@@ -20,7 +24,23 @@ export async function GET(
 
     const deployments = await adapter.listDeployments?.() || [];
 
-    return NextResponse.json(deployments);
+    // Attached here rather than fetched separately: it is one indexed count per review-enabled
+    // deployment, and a second round trip per row would cost more than the counts do.
+    const openThreads = openThreadCounts(deployments);
+
+    // Asked of the server, not the browser: a project another device has not pulled yet is not gone.
+    const missing = new Set<string>();
+    for (const projectId of new Set(deployments.map((d) => d.projectId))) {
+      if (!(await adapter.getProject(projectId))) missing.add(projectId);
+    }
+
+    return NextResponse.json(
+      deployments.map(d => ({
+        ...toPublicDeployment(withPublicUrl(d)),
+        openReviewThreads: openThreads[d.id],
+        ...(missing.has(d.projectId) ? { projectMissing: true } : {}),
+      }))
+    );
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -41,7 +61,7 @@ export async function POST(
   { params }: { params: Promise<{ workspaceId: string }> }
 ) {
   try {
-    const { adapter } = await getWorkspaceContext(params);
+    const { adapter, workspaceId } = await getWorkspaceContext(params);
 
     const body = await request.json();
     const { projectId, name, slug } = body;
@@ -68,7 +88,6 @@ export async function POST(
       projectId,
       name,
       slug: slug || undefined,
-      enabled: false,
       underConstruction: false,
       headScripts: [],
       bodyScripts: [],
@@ -98,7 +117,16 @@ export async function POST(
       await adapter.createDeployment(deployment);
     }
 
-    return NextResponse.json(deployment, { status: 201 });
+    // Register the routing row now rather than only on publish, so routes addressed by deployment
+    // id alone (analytics, edge functions, the scheduler) can find the owning workspace database
+    // from the moment the deployment exists. Never overwrites an existing slug or custom domain.
+    try {
+      ensureDeploymentRoute(deployment.id, workspaceId);
+    } catch (routeError) {
+      logger.warn('[Deployments API] Failed to register deployment route:', routeError);
+    }
+
+    return NextResponse.json(toPublicDeployment(deployment), { status: 201 });
   } catch (error) {
     if (error instanceof Error && error.message === 'Unauthorized') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

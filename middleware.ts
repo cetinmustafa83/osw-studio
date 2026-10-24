@@ -14,20 +14,18 @@
 
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-import { verifySession, maybeRefreshSession, SESSION_COOKIE_NAME, SESSION_DURATION } from '@/lib/auth/session';
+import { verifySession, maybeRefreshSession, sessionCookieName, sessionCookieOptions, clearSessionOnResponse } from '@/lib/auth/session';
+import { clearWorkspaceOnResponse, workspaceFromRequest } from '@/lib/web/workspace-cookie';
 import type { SessionData } from '@/lib/auth/session';
+import { pendingMcpCookieName, pendingMcpCookieOptions, pendingAuthorizationIsWellFormed } from '@/lib/mcp/pending';
+import { isCrossOriginWrite } from '@/lib/web/origin-guard';
+import { isRelocatedSitePath, isSiteHost, isSitePath, isStudioHost, requestHost, sitesMode } from '@/lib/web/site-origin';
 
 async function nextWithRefreshedSession(session: SessionData): Promise<NextResponse> {
   const response = NextResponse.next();
   const refreshed = await maybeRefreshSession(session);
   if (refreshed) {
-    response.cookies.set(SESSION_COOKIE_NAME, refreshed, {
-      httpOnly: true,
-      secure: process.env.SECURE_COOKIES !== 'false' && process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: SESSION_DURATION / 1000,
-      path: '/',
-    });
+    response.cookies.set(sessionCookieName(), refreshed, sessionCookieOptions());
   }
   return response;
 }
@@ -46,13 +44,38 @@ export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const isDesktop = process.env.OSW_DESKTOP === 'true';
 
+  // Before anything else, desktop included: its API has no session at all, so any page the user
+  // opens could otherwise write to it on localhost.
+  if (isCrossOriginWrite(request.method, pathname, request.headers)) {
+    return NextResponse.json({ error: 'Cross-origin request refused' }, { status: 403 });
+  }
+
+  // Sites served away from the studio (lib/web/site-origin.ts). A site host answers only what a
+  // site needs, which matters most on desktop, whose API has no session to check. On the studio
+  // host, a site document is sent to where it lives instead of being served on this origin.
+  const host = requestHost(request.headers);
+  if (isSiteHost(host)) {
+    return isSitePath(pathname) ? NextResponse.next() : new NextResponse('Not found', { status: 404 });
+  }
+  if (sitesMode() !== 'same-origin' && isStudioHost(host) && isRelocatedSitePath(pathname)) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return new NextResponse('Not found', { status: 404 });
+    }
+    return NextResponse.rewrite(new URL(`/api/site-location${pathname}${request.nextUrl.search}`, request.url));
+  }
+
   // Desktop app: skip auth but still handle workspace routing
   if (isDesktop) {
+    // Only ever addressed by loopback. Any other Host is a page that resolved its own name to this
+    // machine (DNS rebinding), and the desktop API has no session to stop it.
+    if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host)) {
+      return new NextResponse('Not found', { status: 404 });
+    }
     // Legacy redirect: /admin/{view} -> /w/{workspaceId}/{view}
     if (pathname.startsWith('/admin')) {
       for (const view of WORKSPACE_VIEWS) {
         if (pathname === `/admin/${view}` || pathname.startsWith(`/admin/${view}/`)) {
-          const workspaceId = request.cookies.get('osw_workspace')?.value;
+          const workspaceId = workspaceFromRequest(request);
           if (workspaceId) {
             const newPath = pathname.replace(`/admin/${view}`, `/w/${workspaceId}/${view}`);
             return NextResponse.redirect(new URL(newPath + request.nextUrl.search, request.url));
@@ -66,6 +89,30 @@ export async function middleware(request: NextRequest) {
   }
 
   // ============================================
+  // A held MCP authorization, resumed after an external login
+  // ============================================
+  // The consent screen parks the request here when a signed-out visitor is sent to the gateway to
+  // log in, because the gateway carries no destination of its own and lands them on a workspace.
+  // The first page they open once signed in spends the cookie and puts them back on consent.
+  if (isServerMode && request.method === 'GET' && !pathname.startsWith('/mcp/') && !pathname.startsWith('/api/')) {
+    const pending = request.cookies.get(pendingMcpCookieName())?.value;
+    if (pending) {
+      const token = request.cookies.get(sessionCookieName())?.value;
+      const resumed = token ? await verifySession(token) : null;
+      // Spent either way once a session exists: a value that fails validation is not going to start
+      // passing, and leaving it would redirect every page view until it expires.
+      if (resumed) {
+        const wellFormed = pendingAuthorizationIsWellFormed(pending);
+        const target = new URL(wellFormed ? '/mcp/authorize' : '/', request.url);
+        if (wellFormed) target.search = `?${pending}`;
+        const response = NextResponse.redirect(target);
+        response.cookies.set(pendingMcpCookieName(), '', pendingMcpCookieOptions(0));
+        return response;
+      }
+    }
+  }
+
+  // ============================================
   // Workspace page routes: /w/[workspaceId]/*
   // ============================================
   if (pathname.startsWith('/w/')) {
@@ -73,11 +120,11 @@ export async function middleware(request: NextRequest) {
       return NextResponse.redirect(new URL('/', request.url));
     }
 
-    const token = request.cookies.get('osw_session')?.value;
+    const token = request.cookies.get(sessionCookieName())?.value;
     if (!token) {
       const response = loginRedirect(request);
       // Clear stale workspace cookie
-      response.cookies.delete('osw_workspace');
+      clearWorkspaceOnResponse(response);
       return response;
     }
 
@@ -85,8 +132,8 @@ export async function middleware(request: NextRequest) {
     if (!session) {
       const response = loginRedirect(request);
       // Clear stale cookies
-      response.cookies.delete('osw_session');
-      response.cookies.delete('osw_workspace');
+      clearSessionOnResponse(response);
+      clearWorkspaceOnResponse(response);
       return response;
     }
 
@@ -101,7 +148,7 @@ export async function middleware(request: NextRequest) {
       return NextResponse.json({ error: 'Not available in Browser mode' }, { status: 404 });
     }
 
-    const token = request.cookies.get('osw_session')?.value;
+    const token = request.cookies.get(sessionCookieName())?.value;
     if (!token) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -121,7 +168,7 @@ export async function middleware(request: NextRequest) {
       return NextResponse.json({ error: 'Not available in Browser mode' }, { status: 404 });
     }
 
-    const token = request.cookies.get('osw_session')?.value;
+    const token = request.cookies.get(sessionCookieName())?.value;
     if (!token) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -141,7 +188,7 @@ export async function middleware(request: NextRequest) {
       return NextResponse.json({ error: 'Not available in Browser mode' }, { status: 404 });
     }
     // Defense-in-depth: verify session for admin API routes
-    const token = request.cookies.get('osw_session')?.value;
+    const token = request.cookies.get(sessionCookieName())?.value;
     const apiKey = request.headers.get('x-instance-api-key');
     if (!token && !apiKey) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -176,7 +223,7 @@ export async function middleware(request: NextRequest) {
       return NextResponse.next();
     }
 
-    const token = request.cookies.get('osw_session')?.value;
+    const token = request.cookies.get(sessionCookieName())?.value;
     if (!token) return loginRedirect(request);
 
     const session = await verifySession(token);
@@ -185,7 +232,7 @@ export async function middleware(request: NextRequest) {
     // Only admins can access user/workspace management
     if (!session.isAdmin && (pathname.startsWith('/admin/users') || pathname.startsWith('/admin/workspaces'))) {
       // Redirect non-admin to their default workspace
-      const workspaceId = request.cookies.get('osw_workspace')?.value;
+      const workspaceId = workspaceFromRequest(request);
       if (workspaceId) {
         return NextResponse.redirect(new URL(`/w/${workspaceId}/projects`, request.url));
       }
@@ -195,7 +242,7 @@ export async function middleware(request: NextRequest) {
     // Legacy redirect: /admin/{view} -> /w/{workspaceId}/{view}
     for (const view of WORKSPACE_VIEWS) {
       if (pathname === `/admin/${view}` || pathname.startsWith(`/admin/${view}/`)) {
-        const workspaceId = request.cookies.get('osw_workspace')?.value;
+        const workspaceId = workspaceFromRequest(request);
         if (workspaceId) {
           const newPath = pathname.replace(`/admin/${view}`, `/w/${workspaceId}/${view}`);
           return NextResponse.redirect(new URL(newPath + request.nextUrl.search, request.url));
@@ -207,7 +254,7 @@ export async function middleware(request: NextRequest) {
 
     // /admin root redirect
     if (pathname === '/admin' || pathname === '/admin/') {
-      const workspaceId = request.cookies.get('osw_workspace')?.value;
+      const workspaceId = workspaceFromRequest(request);
       if (workspaceId) {
         return NextResponse.redirect(new URL(`/w/${workspaceId}/projects`, request.url));
       }
@@ -220,8 +267,37 @@ export async function middleware(request: NextRequest) {
   return NextResponse.next();
 }
 
+/**
+ * Static-asset extensions skip the middleware entirely.
+ *
+ * A preview iframe is a `srcdoc` document with no base URL of its own, so any asset reference the
+ * VFS interceptor does not resolve is sent to this app instead. A project carrying references to
+ * files it does not contain (a scraped site whose lazily-loaded scripts were never captured) turns
+ * every one of those into a request here, and a loader that retries turns it into thousands. Each
+ * would otherwise verify the session JWT, and possibly re-sign it, before the router returns 404.
+ *
+ * What makes this safe is that no guarded route can end in one of these. `/api/server-generate` and
+ * `/api/admin/dashboard` have this middleware as their only gate, and they are reachable only at
+ * fixed paths with no extension; every route under `/api/w` additionally authenticates itself. A
+ * dynamic segment added under a prefix that does not authenticate itself would break that, since
+ * the segment's value is the end of the path.
+ *
+ * What is lost is a redirect to the login page for a *page* path ending in one of these, which no
+ * real workspace view does.
+ *
+ * `/api/` paths are never skipped, whatever they end in: a route whose last segment is a value
+ * (`/api/w/{id}/sync/projects/{id}`) can be sent one ending in `.js`, and the cross-origin write
+ * check here is the only one those routes have. Preview misses resolve against page paths, not `/api/`.
+ *
+ * Nor are `/deployments/` and `/review/` paths: they are where a published site lives, and on the
+ * studio host they are redirected to the site's own host (`lib/web/site-origin.ts`). Skipping an
+ * `.svg` there would serve it on the studio's origin, and an SVG opened as a page runs its script.
+ *
+ * Written out rather than composed from a constant: Next has to statically analyse this value at
+ * build time and ignores one it cannot, which would leave every route above unguarded.
+ */
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|deployments/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+    '/((?!_next/static|_next/image|favicon.ico|(?!api/|deployments/|review/).*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|avif|js|mjs|cjs|css|map|woff|woff2|ttf|otf|eot)$).*)',
   ],
 };

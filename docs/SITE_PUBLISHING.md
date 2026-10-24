@@ -54,12 +54,9 @@ Server Mode lets you publish static sites directly from your OSW Studio instance
 
 ### Accessing Published Deployments
 
-**Default URL:**
-```
-https://your-osw-instance.com/deployments/{id}/
-```
+Where a deployment is served depends on the install: its own subdomain or custom domain (`STATIC_PROXY`), `https://sites.example.com/deployments/{id}/` (`SITES_ORIGIN`), or the studio's own address when neither is set. On the studio's address, `/deployments/{id}/` redirects to the site. See [Where Published Sites Are Served](?doc=server-mode).
 
-**Clean URLs** (Next.js rewrites):
+**Clean URLs**, under a `/deployments/{id}/` path:
 ```
 /deployments/{id}/about → /deployments/{id}/about.html
 /deployments/{id}/blog/post → /deployments/{id}/blog/post.html
@@ -166,6 +163,16 @@ Optimize your deployment for search engines:
 - sitemap.xml
 - robots.txt
 
+**A page's own tags come first.** These settings apply to the whole deployment, so they are used as
+defaults: if a page already has its own title, description, keywords, canonical URL or Open Graph
+image in its `<head>`, that is what gets published and the setting is left unused for that page.
+Anything a page does not set is filled in from here. That keeps a multi-page site's per-page titles,
+which is what you want for search results; set the title on the page itself when you want it to
+differ per page.
+
+A few tags are applied to every page regardless, because they describe the deployment rather than
+the page: the Open Graph URL and type, the Twitter card type, and the noindex/nofollow options.
+
 ### Compliance
 
 GDPR/CCPA cookie consent and privacy compliance:
@@ -202,13 +209,19 @@ Right-click any deployment card for actions:
 | **View Source** | Open source project |
 | **Analytics** | View deployment analytics dashboard |
 | **Capture Thumbnail** | Update preview image |
-| **Unpublish** | Disable deployment (keeps settings) |
+| **Unpublish** | Take the site off traffic, keeping the deployment and its data |
 | **Delete** | Permanently remove deployment |
 
 ### Unpublish vs Delete
 
-- **Unpublish**: Disables the deployment but preserves all settings. You can re-publish later.
-- **Delete**: Permanently removes the deployment and all its settings.
+- **Unpublish**: Removes the published files, so the site stops answering. Its edge functions stop
+  answering too, and its scheduled functions stop running. The deployment keeps its settings, its
+  database and its analytics, and it keeps its address, so publishing again puts the same site back
+  at the same URL.
+  Pages are served with an hour of cache, so a visitor who loaded the site recently may still see it
+  from their own browser cache for up to that long.
+- **Delete**: Permanently removes the deployment, its settings, its database and its analytics. The
+  address is released, so a later deployment of the same project gets a different one.
 
 ### Version Tracking
 
@@ -267,5 +280,6 @@ See troubleshooting section in [Custom Domains Guide](CUSTOM_DOMAINS.md#troubles
 ## Next Steps
 
 - **[Backend](?doc=backend-features)** - Database, edge functions, secrets
+- **[MCP Server](?doc=mcp-server)** - Create, publish and unpublish deployments from an outside agent
 - **[Server Mode](?doc=server-mode)** - Setup and deployment
 - **[Troubleshooting](?doc=troubleshooting)** - Fix common issues

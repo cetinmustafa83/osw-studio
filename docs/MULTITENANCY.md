@@ -8,6 +8,8 @@ OSW Studio server mode supports workspaces and multiple users on a single instan
 
 A workspace is a self-contained environment with its own projects, deployments, templates, skills, and quotas. Each workspace maps to its own SQLite database at `data/workspaces/{id}/osws.sqlite`. Data in one workspace is completely isolated from other workspaces.
 
+Images, fonts and other binary files are stored beside that database in `data/workspaces/{id}/blobs/`, not inside it, so a published deployment can share them rather than keeping a second copy. **Back up the whole `data/workspaces/{id}/` directory, not just the `.sqlite` file** — a database restored without its `blobs/` directory loads, but every image in every project comes back empty.
+
 Workspaces are what you manage. Users are just accounts that get access to workspaces.
 
 ### Access Model
@@ -70,7 +72,7 @@ API routes follow the same pattern:
 ```
 /api/w/{workspaceId}/sync/projects
 /api/w/{workspaceId}/deployments
-/api/w/{workspaceId}/shell/execute
+/api/w/{workspaceId}/bash/execute
 ```
 
 System-wide admin pages (no workspace context):
@@ -168,10 +170,7 @@ GET /api/workspaces -- list workspaces the current user has access to
 
 ## Quotas
 
-Each workspace has configurable limits. Defaults:
-- 3 projects
-- 1 published deployment
-- 100 MB storage
+Each workspace has configurable limits (max projects, max deployments, max storage). New workspaces default to unlimited. The admin can lower limits per workspace via the admin UI or API.
 
 Enforced at:
 - **Project creation** — rejects sync push when at project limit
@@ -180,7 +179,7 @@ Enforced at:
 
 A warning banner appears in the workspace UI when storage usage exceeds 80%.
 
-Configurable per-workspace via the admin UI or API. An agency might give basic clients 1 project / 1 deployment and premium clients 10 / 5.
+An agency might give basic clients 1 project / 1 deployment and premium clients 10 / 5.
 
 ## Upgrading from Single-User Mode
 

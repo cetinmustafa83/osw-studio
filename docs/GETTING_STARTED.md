@@ -22,15 +22,24 @@ Use a cloud AI service. You'll need an API key and will pay per usage (typically
 | **Google** | [Get Key](https://aistudio.google.com/apikey) |
 | **Groq** | [Get Key](https://console.groq.com/keys) |
 | **HuggingFace** | [Get Token](https://huggingface.co/settings/tokens) |
+| **DeepSeek** | [Get Key](https://platform.deepseek.com/api_keys) |
 | **SambaNova** | [Get Key](https://cloud.sambanova.ai/) |
 | **MiniMax** | [Get Key](https://www.minimax.io/platform/user-center/basic-information/interface-key) |
 | **Zhipu** | [Get Key](https://bigmodel.cn/usercenter/apikeys) |
+| **Pollinations** | [Get Key](https://enter.pollinations.ai/keys) |
+| **Vercel AI Gateway** | [Get Key](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys) |
 
 **Note**: OSW Studio is developed using OpenRouter, so that provider has the most testing.
 
-### Option A2: HuggingFace (Free Tier)
+### Sign in with OpenRouter (No Key to Copy)
 
-HuggingFace provides $0.10/month in free inference credits to all users — no payment method required.
+When nothing is connected yet, the chat shows ways to connect. **Sign in** next to OpenRouter takes you to OpenRouter, and you come back connected. A new OpenRouter account can use free models up to a daily limit; adding credit unlocks paid models. An account that has never bought credit starts on **Free models**, the first entry in OpenRouter's model list, which uses the best free model available and moves on when one is busy. Pick any other model and it stays picked.
+
+You can also paste a key from any provider into the field under the options. OSW Studio recognises most providers from the key itself, and asks when it cannot tell.
+
+### Option A2: HuggingFace
+
+HuggingFace bills inference to your HuggingFace account. A free account has no inference credit, so buy credits on [huggingface.co/settings/billing](https://huggingface.co/settings/billing) first; a PRO subscription includes $2 a month. For a free start, use OpenRouter's free models instead.
 
 1. Create an account at [huggingface.co](https://huggingface.co)
 2. Go to [Settings → Access Tokens](https://huggingface.co/settings/tokens)
@@ -91,19 +100,25 @@ Let's build a simple personal website.
 1. Click **Projects** in the sidebar
 2. Click **+ New Project**
 3. Name your project (e.g., "My Portfolio")
-4. Choose a runtime and template:
-   - **Website Starter** - Minimal pure HTML/CSS/JS starting point
-   - **Starter (Handlebars)** - Handlebars templating with partials
-   - **Example Studios** - Multi-page portfolio with Handlebars
-   - **Starter (React + TypeScript)** - Component-based React app
-   - **Starter (Preact + TypeScript)** - Lightweight React alternative (~3KB)
-   - **Starter (Svelte)** - Compile-time reactive framework
-   - **Starter (Vue)** - Progressive framework with SFC support
-   - **Starter (Python)** - Python scripts via Pyodide WASM
-   - **Starter (Lua)** - Lua scripts via wasmoon WASM
-   - **Landing Page with Contact Form** - Contact page wired to an edge function (Server Mode)
-   - **React Demo: Task Tracker** - Fully working task app with local state
-   - **Blog with Comments** - Multi-page blog with comments via a server function (Server Mode)
+4. Choose a template. The list is grouped by what you're setting out to make, and starts on
+   **Handlebars Starter**, an empty website with partials so a nav or footer is written once. Some
+   of the twenty:
+   - **Static Starter** - an empty website in plain HTML, CSS and JavaScript
+   - **Business Website** - one page for a local business: services, prices, hours, location
+   - **Portfolio & CV** - one page about one person: selected work, bio, work history
+   - **Example Studios** - multi-page agency portfolio with Handlebars
+   - **LLM Wiki** - a knowledge base the assistant writes and keeps current as you add sources
+   - **Projects & Tasks** - a board of what you are working on, kept in order by the assistant
+   - **Store Locator** - a searchable map of your locations, ready to embed elsewhere
+   - **Guided Chat** - a chat widget with pre-set replies, needing no backend
+   - **To-do List** - a checklist that saves itself in your browser
+   - **Landing Page with Contact Form** - contact page wired to an edge function (Server Mode)
+   - **Blog with Comments** - multi-page blog with comments via a server function (Server Mode)
+   - **AI Assistant** - a chat page whose API key stays in a server function (Server Mode)
+   - **Spring Boot REST API** - a Java service you edit here and build elsewhere
+   - **Runtime starters** - a closed section holding the eight minimal setups, one per runtime
+
+   The template sets the project's runtime, and you can change it later in project settings.
 
 You'll see the workspace with 4 panels:
 - **Chat** (left-most) - Talk to AI

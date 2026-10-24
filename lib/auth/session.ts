@@ -8,8 +8,10 @@ import { SignJWT, jwtVerify } from 'jose';
 import { cookies } from 'next/headers';
 import { timingSafeEqual } from 'crypto';
 import type { NextRequest } from 'next/server';
+import { secureCookies } from './secure-cookies';
 
-const SESSION_COOKIE_NAME = 'osw_session';
+/** The session cookie's name before it took the `__Host-` prefix, and wherever cookies are not Secure. */
+const LEGACY_SESSION_COOKIE_NAME = 'osw_session';
 const SESSION_DURATION = 24 * 60 * 60 * 1000; // 24 hours
 
 function getSecretKey(): Uint8Array {
@@ -55,6 +57,13 @@ export async function verifySession(token: string): Promise<SessionData | null> 
     const secret = getSecretKey();
     const { payload } = await jwtVerify(token, secret);
 
+    // SESSION_SECRET also signs handoff tokens and review-session cookies, and a review cookie is
+    // handed to any anonymous visitor of a review copy — so a valid signature on its own no longer
+    // means "account session". Every other family stamps a `purpose`; account sessions never do, so
+    // refusing any stamped token tells them apart here rather than leaving it to a downstream user
+    // lookup that happens to find nothing.
+    if (payload.purpose !== undefined) return null;
+
     return {
       userId: payload.userId as string,
       email: payload.email as string,
@@ -80,7 +89,49 @@ export async function maybeRefreshSession(session: SessionData): Promise<string 
   return createSession(session.userId, session.email, session.isAdmin);
 }
 
-export { SESSION_COOKIE_NAME, SESSION_DURATION };
+/**
+ * The session cookie's name. `__Host-` wherever cookies are Secure: the browser then accepts it only
+ * from this exact host, with `Path=/` and no `Domain`, so a published site on a subdomain of the same
+ * domain cannot plant one for the studio (cookie tossing). Plain HTTP cannot carry the prefix.
+ */
+export function sessionCookieName(): string {
+  return secureCookies() ? `__Host-${LEGACY_SESSION_COOKIE_NAME}` : LEGACY_SESSION_COOKIE_NAME;
+}
+
+/**
+ * Put a new session on a response. Also clears a session cookie still held under the old name,
+ * which the browser would otherwise keep sending until it expired.
+ */
+export function setSessionOnResponse(
+  response: { cookies: { set(name: string, value: string, options: object): unknown; delete(name: string): unknown } },
+  token: string
+): void {
+  const name = sessionCookieName();
+  response.cookies.set(name, token, sessionCookieOptions());
+  if (name !== LEGACY_SESSION_COOKIE_NAME) response.cookies.delete(LEGACY_SESSION_COOKIE_NAME);
+}
+
+/**
+ * Clear the session on a response. A `__Host-` cookie is cleared only by a Set-Cookie that carries
+ * the same attributes (Secure, Path=/): a bare delete is refused by the browser and leaves it set.
+ */
+export function clearSessionOnResponse(
+  response: { cookies: { set(name: string, value: string, options: object): unknown; delete(name: string): unknown } }
+): void {
+  response.cookies.set(sessionCookieName(), '', { ...sessionCookieOptions(), maxAge: 0 });
+  if (sessionCookieName() !== LEGACY_SESSION_COOKIE_NAME) response.cookies.delete(LEGACY_SESSION_COOKIE_NAME);
+}
+
+/** The attributes every place that sets the session cookie uses. */
+export function sessionCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: secureCookies(),
+    sameSite: 'lax' as const,
+    maxAge: SESSION_DURATION / 1000,
+    path: '/',
+  };
+}
 
 /**
  * Get current session from cookies
@@ -92,7 +143,7 @@ export async function getSession(): Promise<SessionData | null> {
   }
 
   const cookieStore = await cookies();
-  const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  const token = cookieStore.get(sessionCookieName())?.value;
 
   if (!token) {
     return null;
@@ -113,36 +164,6 @@ export async function getSession(): Promise<SessionData | null> {
   }
 
   return session;
-}
-
-/**
- * Set session cookie
- */
-export async function setSessionCookie(token: string): Promise<void> {
-  const cookieStore = await cookies();
-  cookieStore.set(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    secure: process.env.SECURE_COOKIES !== 'false' && process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    maxAge: SESSION_DURATION / 1000,
-    path: '/',
-  });
-}
-
-/**
- * Clear session cookie
- */
-export async function clearSessionCookie(): Promise<void> {
-  const cookieStore = await cookies();
-  cookieStore.delete(SESSION_COOKIE_NAME);
-}
-
-/**
- * Check if user is authenticated
- */
-export async function isAuthenticated(): Promise<boolean> {
-  const session = await getSession();
-  return session !== null;
 }
 
 /**

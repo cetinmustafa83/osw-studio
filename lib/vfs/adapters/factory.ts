@@ -8,16 +8,7 @@
 
 import { StorageAdapter } from './types';
 import { IndexedDBAdapter } from './indexeddb-adapter';
-
-/**
- * Read the workspace ID from the osw_workspace cookie (client-side).
- * Returns undefined if not in a browser or no workspace cookie set.
- */
-function getWorkspaceId(): string | undefined {
-  if (typeof document === 'undefined') return undefined;
-  const match = document.cookie.match(/(?:^|;\s*)osw_workspace=([^;]+)/);
-  return match?.[1] || undefined;
-}
+import { readWorkspaceCookie } from '@/lib/web/workspace-cookie';
 
 /**
  * Create storage adapter for client-side usage.
@@ -26,7 +17,7 @@ function getWorkspaceId(): string | undefined {
  */
 export function createClientAdapter(): StorageAdapter {
   const isServerMode = process.env.NEXT_PUBLIC_SERVER_MODE === 'true';
-  const workspaceId = isServerMode ? getWorkspaceId() : undefined;
+  const workspaceId = isServerMode ? readWorkspaceCookie() : undefined;
   const dbName = workspaceId ? `osw-studio-${workspaceId}` : undefined;
   return new IndexedDBAdapter(dbName);
 }

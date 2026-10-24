@@ -8,9 +8,9 @@
  * The core agent loop lives in core/agent-loop.ts. This file only handles:
  * - Constructor wiring (configManager → adapters → coordinator → loop)
  * - execute(): skill evaluation + message construction, then delegates to AgentLoop
- * - stop() / continue() / importConversation(): thin pass-through
+ * - stop() / importConversation(): thin pass-through
  * - completionGate: drains runtime errors from preview iframe
- * - onPausableError: pause/resume UI flow
+ * - onProviderError: stop on a provider error (or move "Free models" on), with ways to continue
  * - Checkpoint recording (onAfterExecute hook)
  * - Telemetry emission
  * - Cost accumulation (configManager.updateSessionCost, VFS project cost)
@@ -18,11 +18,15 @@
 
 import { Agent, AgentType, agentRegistry } from './agent';
 import { vfs } from '@/lib/vfs';
-import { checkpointManager, Checkpoint } from '@/lib/vfs/checkpoint';
+import { checkpointManager, Checkpoint, type CheckpointLabel } from '@/lib/vfs/checkpoint';
 import { saveManager } from '@/lib/vfs/save-manager';
 import { configManager } from '@/lib/config/storage';
 import { getProvider, getModelContextLength } from '@/lib/llm/providers/registry';
+import { boundCompactionLimit, resolveLocalContextLength } from '@/lib/llm/local-context';
 import type { ProviderId } from '@/lib/llm/providers/types';
+import { isFreeModels, FREE_MODELS_FALLBACK, FREE_MODELS_PROVIDERS, FREE_MODELS_ID } from './suggestions/free-models';
+import { outcomeForStop, recordModelOutcome, switchReason } from './suggestions/observed';
+import { CONTINUE_AFTER_STOP_PROMPT } from './continue-prompt';
 import { CostCalculator } from './cost-calculator';
 import { ToolCall, UsageInfo, ContentBlock } from './types';
 import { logger } from '@/lib/utils';
@@ -43,11 +47,11 @@ import type { ServerOrchestratorContext } from '@/lib/server-generate/types';
 import type { ApprovalRequest, ApprovalOutcome, PermissionMode, GateDecision } from './permissions';
 import type { ResolvedAssignment, ModelRef } from '@/lib/llm/models/assignment';
 import { transcribeAudio } from '@/lib/llm/transcribe';
-import { generateImage } from '@/lib/llm/image-gen';
+import { generateImage, imageModelFor } from '@/lib/llm/image-gen';
 
 import { AgentLoop } from './core/agent-loop';
 import { ContextManagerImpl } from './core/context-manager';
-import { OswsProviderAdapter, PausableApiError } from './provider-adapter';
+import { OswsProviderAdapter, ProviderApiError } from './provider-adapter';
 import { OswsToolExecutor } from './tool-executor';
 import { MultiAgentCoordinator } from './coordinator';
 import type { Message, ProgressReporter, CostTracker, AgentLoopConfig, AgentLoopResult, CompactionConfig } from './core/types';
@@ -139,6 +143,28 @@ export interface MultiAgentResult {
 // MultiAgentOrchestrator
 // ---------------------------------------------------------------------------
 
+/** Categories where an identical resend cannot succeed, whatever the user does meanwhile. */
+// `blocked`, `model_refused`: the same request to the same model is refused the same way.
+const TERMINAL_CATEGORIES = new Set(['tool_not_supported', 'invalid_request', 'context_too_long', 'blocked', 'model_refused']);
+
+/** The model is the problem, so "Free models" can move on to another one. */
+const SWITCHABLE_CATEGORIES = new Set(['model_busy', 'model_not_found', 'blocked', 'model_refused']);
+
+/**
+ * Whether resending the same request on the same model is pointless, so the stopped task offers
+ * no plain Continue. A spent allowance is not terminal: it renews or can be topped up, and the task
+ * can continue on another model meanwhile. A missing model is, except for OpenRouter's 503, which
+ * means no provider is serving the model right now rather than that it is gone.
+ */
+export function isTerminalApiError(error: ProviderApiError): boolean {
+  if (TERMINAL_CATEGORIES.has(error.errorCategory)) return true;
+  if (error.errorCategory === 'model_not_found') return error.status !== 503;
+  const config = getProvider(error.provider);
+  // An expired OAuth sign-in has just been cleared by the adapter; a pasted key can be replaced.
+  if (error.errorCategory === 'auth_expired' && config.usesOAuth) return true;
+  return false;
+}
+
 export class MultiAgentOrchestrator {
   private projectId: string;
   private rootAgent: Agent;
@@ -164,7 +190,15 @@ export class MultiAgentOrchestrator {
 
   private stopped = false;
   private abortController = new AbortController();
-  private pauseResolve: (() => void) | null = null;
+
+  /**
+   * "Free models" resolved to a real model for this run: the top suggestion when the run starts,
+   * the next one after a busy answer. Never written to the user's selection, which stays "Free
+   * models". Null until worked out, when requests go to OpenRouter's own free router.
+   */
+  private freeModelPick: string | null = null;
+  /** Candidates a server run on "Free models" has used, so a rotation never goes back to one. */
+  private freeModelsTried = new Set<string>();
 
   private totalCost = 0;
   private totalUsage: UsageInfo = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cost: 0 };
@@ -213,23 +247,9 @@ export class MultiAgentOrchestrator {
     if (assignment?.agent?.model) this.model = assignment.agent.model;
   }
 
-  continue(): void {
-    if (this.pauseResolve) {
-      // Note: do NOT replace abortController here. It was not aborted on pause,
-      // and the ToolExecutor holds its signal — swapping it would disconnect
-      // stop() from in-flight tool execution for the rest of the run.
-      this.pauseResolve();
-      this.pauseResolve = null;
-    }
-  }
-
   stop(): void {
     this.stopped = true;
     this.abortController.abort();
-    if (this.pauseResolve) {
-      this.pauseResolve();
-      this.pauseResolve = null;
-    }
     logger.info('[MultiAgentOrchestrator] Execution stopped by user');
   }
 
@@ -271,6 +291,14 @@ export class MultiAgentOrchestrator {
       }
     }
 
+    // A message whose run stopped before any reply (a refused or failed request) is an instruction
+    // nobody answered. Continue takes it up as the task; a new message replaces it, so the model does
+    // not read both as what to do. The thread keeps showing it; only the model's history drops it,
+    // through the same event compaction uses, so a later run rebuilds without it.
+    if (userPrompt !== CONTINUE_AFTER_STOP_PROMPT && this.dropUnansweredMessages(conversation)) {
+      this.onProgress?.('conversation_replaced', { messages: [...conversation.messages] });
+    }
+
     try {
       // 1. Build system prompt and project context
       let fileTreeStr: string | undefined;
@@ -281,7 +309,7 @@ export class MultiAgentOrchestrator {
 
       const serverCtxMeta = this.getVFS().getServerContextMetadata();
       const modelSupportsTools = this.checkModelSupportsTools();
-      let systemPrompt = await buildSystemPrompt(this.chatMode, serverCtxMeta, this.projectId, this.rootAgent.type, modelSupportsTools, this.isImageGenAvailable(), this.isWebSearchAvailable());
+      let systemPrompt = await buildSystemPrompt(this.chatMode, serverCtxMeta, this.projectId, this.rootAgent.type, modelSupportsTools, this.isImageGenAvailable(), this.isWebSearchAvailable(), !!this.serverContext);
       if (this.rootAgent.type === 'interview') {
         systemPrompt = withInterviewAgenda(systemPrompt, this.interviewTemplateId, this.interviewTemplate);
       }
@@ -291,8 +319,10 @@ export class MultiAgentOrchestrator {
         this.addMessage(this.currentConversationId, { role: 'system', content: systemPrompt });
       }
 
+      // The project context rides on the first user message. A first message dropped as unanswered
+      // took it along, so a conversation with no user message left gets it again.
       let projectContext = '';
-      if (!hasExistingSystemMessage) {
+      if (!hasExistingSystemMessage || !conversation.messages.some((m) => m.role === 'user')) {
         projectContext = await buildProjectContext(fileTreeStr, serverCtxMeta);
       }
 
@@ -416,7 +446,7 @@ export class MultiAgentOrchestrator {
 
       // 5. Post-run: checkpoint
       if (this.rootAgent.type !== 'setup') {
-        await this.recordAutoCheckpoint(`After: ${userPrompt.substring(0, 60)}`);
+        await this.recordAutoCheckpoint(`After: ${userPrompt.substring(0, 60)}`, { key: 'afterPrompt', values: { prompt: userPrompt.substring(0, 60) } });
       }
 
       return {
@@ -432,15 +462,15 @@ export class MultiAgentOrchestrator {
         contextBreakdowns: this.contextBreakdowns.length > 0 ? this.contextBreakdowns : undefined,
       };
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      logger.error('[MultiAgentOrchestrator] Execution error:', errorMessage);
-      this.onProgress?.('error', { message: errorMessage, type: 'execution_error', stack: error instanceof Error ? error.stack : undefined });
+      const errorMessage = error instanceof Error ? error.message : undefined;
+      logger.error('[MultiAgentOrchestrator] Execution error:', errorMessage ?? error);
+      this.onProgress?.('error', { ...(errorMessage ? { message: errorMessage } : {}), type: 'execution_error', stack: error instanceof Error ? error.stack : undefined });
       if (this.rootAgent.type !== 'setup') {
-        await this.recordAutoCheckpoint(`After failure: ${userPrompt.substring(0, 60)}`);
+        await this.recordAutoCheckpoint(`After failure: ${userPrompt.substring(0, 60)}`, { key: 'afterFailure', values: { prompt: userPrompt.substring(0, 60) } });
       }
       return {
         success: false,
-        summary: `Error: ${errorMessage}`,
+        summary: errorMessage ?? '',
         exitReason: 'execution_error',
         conversation: Array.from(this.conversations.values()),
         totalCost: this.totalCost,
@@ -459,6 +489,7 @@ export class MultiAgentOrchestrator {
 
   private async runLoop(): Promise<AgentLoopResult> {
     const conversation = this.conversations.get(this.currentConversationId)!;
+    await this.pickFreeModel();
     const compactionLimit = this.resolveCompactionLimit();
 
     // Build ContextManager from existing conversation
@@ -480,7 +511,7 @@ export class MultiAgentOrchestrator {
         } catch { /* ignore */ }
         const serverCtxMeta = this.getVFS().getServerContextMetadata();
         const systemPrompt = await buildSystemPrompt(
-          this.chatMode, serverCtxMeta, this.projectId, this.rootAgent.type, this.checkModelSupportsTools(), this.isImageGenAvailable(), this.isWebSearchAvailable()
+          this.chatMode, serverCtxMeta, this.projectId, this.rootAgent.type, this.checkModelSupportsTools(), this.isImageGenAvailable(), this.isWebSearchAvailable(), !!this.serverContext
         );
         const projectContext = await buildProjectContext(fileTreeStr, serverCtxMeta);
         return { systemPrompt, projectContext };
@@ -522,7 +553,7 @@ export class MultiAgentOrchestrator {
         return agentMsg;
       });
       skipNextUserMessage = false;
-      this.onProgress?.('conversation_replaced', { messages: conversation.messages });
+      this.onProgress?.('conversation_replaced', { messages: [...conversation.messages] });
       // this.totalUsage.promptTokens reflects the context window size as of the
       // last recorded usage (see costTracker.record below) — the cheapest
       // available approximation of the pre-compaction token count.
@@ -533,6 +564,7 @@ export class MultiAgentOrchestrator {
     const progress: ProgressReporter = {
       onEvent: (event: string, data?: Record<string, unknown>) => {
         if (event === 'nudge') track('task_nudged');
+        if (event === 'malformed_tool_call') this.recordAgentOutcome('tool_failure');
         this.onProgress?.(event, data);
       },
     };
@@ -575,24 +607,30 @@ export class MultiAgentOrchestrator {
       getDebugStreamEnabled: () => this.getConfig().getDebugStreamEnabled(),
       getModelPricing: (p, m) => this.getConfig().getModelPricing(p, m),
       getCachedModels: (p) => this.getConfig().getCachedModels(p),
+      getLocalContextLength: () => this.getLocalContextLength(),
       progress,
     });
 
     // Build ToolExecutor. Only wire the capability when an image-capable model is
     // assigned — this stays in lockstep with the prompt gating so we never
     // advertise `generate-image` without it working (or vice versa).
-    const imageGen = this.assignment?.imageGen;
-    const generateImageCapability = this.isImageGenAvailable()
+    const onImageRequested = this.serverContext?.onImageRequested;
+    const generateImageCapability = !this.isImageGenAvailable() ? undefined
+      : onImageRequested
+      // Server-side the image model and its key live in the browser, which generates it.
       ? async (prompt: string, opts: { aspectRatio?: string; imageSize?: string }) => {
-          const ref = imageGen === 'agent' ? this.assignment!.agent : imageGen as ModelRef;
-          const apiKey = this.getConfig().getProviderApiKey(ref.provider) || '';
+          const result = await onImageRequested(prompt, opts);
+          if ('error' in result) throw new Error(result.error);
+          return result;
+        }
+      : async (prompt: string, opts: { aspectRatio?: string; imageSize?: string }) => {
           // Request the model's declared output modalities so image-only models
           // (e.g. FLUX, Grok Imagine) aren't sent an unsupported 'text' modality
           // while multimodal models (e.g. Gemini) still get 'text' as they require.
-          const modalities = this.getModelOutputModalities(ref);
-          return generateImage({ provider: ref.provider, apiKey, model: ref.model, prompt, modalities, ...opts });
-        }
-      : undefined;
+          const { ref, modalities } = imageModelFor(this.assignment!, this.getConfig())!;
+          const apiKey = this.getConfig().getProviderApiKey(ref.provider) || '';
+          return generateImage({ provider: ref.provider, apiKey, model: ref.model, prompt, modalities, signal: this.abortController.signal, ...opts });
+        };
     const buildToolExecutor = (executorProgress: ProgressReporter) => {
       const executor = new OswsToolExecutor({
         projectId: this.projectId,
@@ -605,6 +643,10 @@ export class MultiAgentOrchestrator {
         permissionMode: this.permissionMode,
         permissionOverrides: this.permissionOverrides,
         readVersions: this.readVersions,
+        onBuildRequested: this.serverContext?.onBuildRequested,
+        onSearchRequested: this.serverContext?.onSearchRequested,
+        // Server-side runs pause on gated commands (no UI to prompt); browser runs prompt live.
+        pauseForApproval: !!this.serverContext,
       });
       executor.onAfterExecute = async (toolCall, result, durationMs) => {
         track('tool_call', {
@@ -636,6 +678,7 @@ export class MultiAgentOrchestrator {
         getDebugStreamEnabled: () => this.getConfig().getDebugStreamEnabled(),
         getModelPricing: (p, m) => this.getConfig().getModelPricing(p, m),
         getCachedModels: (p) => this.getConfig().getCachedModels(p),
+        getLocalContextLength: () => this.getLocalContextLength(),
         progress: childProgress,
       }),
       createChildExecutor: (childProgress: ProgressReporter) => buildToolExecutor(childProgress),
@@ -643,7 +686,7 @@ export class MultiAgentOrchestrator {
         const serverCtxMeta = this.getVFS().getServerContextMetadata();
         return buildSystemPrompt(
           this.chatMode || agentType === 'explore' || agentType === 'plan',
-          serverCtxMeta, this.projectId, agentType as AgentType, true, this.isImageGenAvailable(), this.isWebSearchAvailable()
+          serverCtxMeta, this.projectId, agentType as AgentType, true, this.isImageGenAvailable(), this.isWebSearchAvailable(), !!this.serverContext
         );
       },
     });
@@ -656,35 +699,55 @@ export class MultiAgentOrchestrator {
       agentType: this.rootAgent.type,
       isReadOnly: this.chatMode || this.rootAgent.isReadOnly,
       completionGate: this.buildCompletionGate(),
-      onPausableError: async (error: Error) => {
+      onProviderError: async (error: Error) => {
         this.apiErrorCount++;
-        const isPausable = error instanceof PausableApiError;
-        this.onProgress?.('error_paused', {
-          message: error.message,
-          status: isPausable ? (error as PausableApiError).status : 0,
-          errorType: isPausable ? (error as PausableApiError).errorType : 'unknown',
-          provider: isPausable ? (error as PausableApiError).provider : '',
-          model: isPausable ? (error as PausableApiError).model : '',
-        });
-        if (isPausable) {
+        const apiError = error instanceof ProviderApiError ? error : null;
+        // Whichever way this ends, the model that failed is passed over by the next suggestion, so
+        // a stopped card does not offer straight back the model the person just moved away from.
+        if (apiError) this.recordStop(apiError);
+
+        // "Free models" is the one selection the app moves on its own: a busy, missing or refusing
+        // free model is passed over for the next suggestion. A model the user picked stays picked.
+        if (apiError && SWITCHABLE_CATEGORIES.has(apiError.errorCategory) && this.onFreeModels()) {
+          if (await this.rotateFreeModel(apiError)) return 'retry';
+        }
+        // A Stop pressed while the rotation was looking is the user's stop, not a provider stop.
+        if (this.stopped) return 'stop';
+
+        if (apiError) {
           track('api_error', {
-            provider: (error as PausableApiError).provider,
-            model: (error as PausableApiError).model,
-            error_type: (error as PausableApiError).errorType,
-            error_category: (error as PausableApiError).errorCategory,
-            status_code: (error as PausableApiError).status,
+            provider: apiError.provider,
+            model: apiError.model,
+            error_type: apiError.errorType,
+            error_category: apiError.errorCategory,
+            status_code: apiError.status,
           });
         } else {
-          // Non-pausable generation error (not a PausableApiError) — still
-          // reaches this handler and can lead to nudge/retry or task failure.
-          // Report best-effort fields only; never the error message.
+          // Not a provider response (a network failure, say). Report best-effort fields only;
+          // never the error message.
           track('api_error', {
             error_type: error.name || 'unknown',
             error_category: 'unknown',
           });
         }
-        await new Promise<void>(resolve => { this.pauseResolve = resolve; });
-        return this.stopped ? 'stop' : 'continue';
+
+        // The task stops rather than waiting: a waiting task holds a server-side run open for as
+        // long as nobody answers. The thread offers to continue from here, on the same model or
+        // another, as a new turn on the same conversation.
+        const details = apiError ? await this.describeStop(apiError) : {};
+        if (this.stopped) return 'stop';
+        this.onProgress?.('api_stopped', {
+          message: error.message,
+          status: apiError?.status ?? 0,
+          errorType: apiError?.errorType ?? 'unknown',
+          errorCategory: apiError?.errorCategory ?? 'unknown',
+          provider: apiError?.provider ?? '',
+          model: apiError?.model ?? '',
+          // Resending the same request cannot help when the provider will refuse it identically.
+          canRetrySame: !(apiError && isTerminalApiError(apiError)),
+          ...details,
+        });
+        return 'stop';
       },
     };
 
@@ -719,6 +782,7 @@ export class MultiAgentOrchestrator {
 
     this.toolCallCount += result.toolCount;
     this.turnCount += result.turnCount;
+    this.recordAgentOutcome(result.toolCount > 0 ? 'ok' : null);
 
     // Mark conversation finished — status reflects the actual loop outcome
     conversation.metadata.completed_at = Date.now();
@@ -760,13 +824,6 @@ export class MultiAgentOrchestrator {
     return true;
   }
 
-  /** A model's declared output modalities from the cached catalog, if known. */
-  private getModelOutputModalities(ref: ModelRef): string[] | undefined {
-    const entry = this.getConfig().getCachedModels(ref.provider)?.models
-      ?.find((m: { id: string; outputModalities?: string[] }) => m.id === ref.model);
-    return entry?.outputModalities?.length ? entry.outputModalities : undefined;
-  }
-
   /**
    * Whether image generation should be offered (prompt docs + wired capability).
    * True when an image-capable model is assigned: an explicit image model (the
@@ -776,13 +833,15 @@ export class MultiAgentOrchestrator {
    * `generate-image` command that fails at runtime.
    */
   private isImageGenAvailable(): boolean {
-    const imageGen = this.assignment?.imageGen;
-    if (!imageGen) return false;
-    if (imageGen !== 'agent') return true;
-    return !!this.getModelOutputModalities(this.assignment!.agent)?.includes('image');
+    // Server-side the assignment lives in the browser, which reports whether it has an image model.
+    if (this.serverContext) return !!this.serverContext.imageGenAvailable;
+    return !!this.assignment && imageModelFor(this.assignment, this.getConfig()) !== null;
   }
 
   private isWebSearchAvailable(): boolean {
+    // Server-side the provider config lives on the client, so trust the flag the client sent
+    // (the search itself is delegated back to the browser). Browser runs read local config.
+    if (this.serverContext) return !!this.serverContext.webSearchAvailable;
     return configManager.isWebSearchConfigured();
   }
 
@@ -906,24 +965,188 @@ export class MultiAgentOrchestrator {
     });
   }
 
-  private getProviderConfig(): { provider: string; apiKey: string; model: string; baseUrl: string } {
+  /**
+   * Note in this browser's record how the agent model did, for the suggestion order. A run that
+   * used tools counts as working; a malformed tool call counts against. Browser runs only.
+   */
+  private recordAgentOutcome(outcome: 'ok' | 'tool_failure' | null): void {
+    if (!outcome || this.serverContext || typeof window === 'undefined') return;
+    let ran: { provider: string; model: string };
+    try {
+      // The model requests went to, which for "Free models" is the free model behind it.
+      ran = this.getProviderConfig();
+    } catch {
+      return;
+    }
+    // OpenRouter's free router answers with a different free model each time, so what it did says
+    // nothing about any one model.
+    if (!ran.model || ran.model === FREE_MODELS_FALLBACK) return;
+    recordModelOutcome(ran.provider, ran.model, outcome);
+  }
+
+  /** Note what a failed request says about its model. Browser runs only, as the record is per browser. */
+  private recordStop(error: ProviderApiError): void {
+    const outcome = outcomeForStop(error.errorCategory);
+    if (!outcome || this.serverContext || typeof window === 'undefined' || !error.model || error.model === FREE_MODELS_FALLBACK) return;
+    recordModelOutcome(error.provider, error.model, outcome);
+  }
+
+  /** Whether this run is on "Free models": the assignment in the browser, the configured model on the server. */
+  private onFreeModels(): boolean {
+    if (!this.serverContext) return isFreeModels(this.assignment?.agent.model);
+    const cfg = this.getConfig();
+    return isFreeModels(cfg.getProviderModel(cfg.getSelectedProvider()) || this.model);
+  }
+
+  /** The browser's ranked free models for a server run, checked: ids only, a bounded list. */
+  private serverFreeCandidates(): string[] {
+    const raw = this.serverContext?.config.getFreeModelCandidates();
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((id): id is string => typeof id === 'string' && /^[\w.\-/:]+$/.test(id) && !isFreeModels(id)).slice(0, 20);
+  }
+
+  /**
+   * Work out which free model "Free models" means right now, and say which in the thread: the
+   * selection names no model, so without this nobody can tell what is answering. A server run takes
+   * the first of the candidates the browser ranked when it started.
+   */
+  private async pickFreeModel(): Promise<void> {
+    if (this.serverContext) {
+      // The browser ranked the candidates when it started this run; none means the free router.
+      if (!this.onFreeModels()) return;
+      this.freeModelsTried.clear();
+      this.freeModelPick = this.serverFreeCandidates()[0] ?? null;
+      if (this.freeModelPick) this.freeModelsTried.add(this.freeModelPick);
+      this.onProgress?.('model_picked', { provider: this.getConfig().getSelectedProvider(), model: this.freeModelPick ?? FREE_MODELS_FALLBACK });
+      return;
+    }
+    const agent = this.assignment?.agent;
+    if (!agent || !isFreeModels(agent.model) || typeof window === 'undefined') return;
+    try {
+      const { rankProviderModels } = await import('./suggestions/suggest');
+      const ranked = await rankProviderModels(agent.provider, { freeOnly: true });
+      this.freeModelPick = ranked.find((r) => !r.coolingDown)?.model.id ?? null;
+    } catch (err) {
+      logger.warn('[MultiAgentOrchestrator] Could not pick a free model:', err);
+    }
+    this.onProgress?.('model_picked', { provider: agent.provider, model: this.freeModelPick ?? FREE_MODELS_FALLBACK });
+  }
+
+  /** Pass over a busy, missing or refusing free model for the next suggestion, and say so in the thread. */
+  private async rotateFreeModel(error: ProviderApiError): Promise<boolean> {
+    if (this.serverContext) {
+      // Down the browser's list, skipping what this run already tried; the browser records the
+      // model passed over when the switch reaches it.
+      const next = this.serverFreeCandidates().find((id) => !this.freeModelsTried.has(id) && id !== error.model);
+      if (!next || this.stopped) return false;
+      this.freeModelsTried.add(next);
+      this.freeModelPick = next;
+      this.onProgress?.('model_switched', {
+        provider: error.provider,
+        fromModel: error.model,
+        toModel: next,
+        reason: switchReason(error.errorCategory),
+        outcome: outcomeForStop(error.errorCategory),
+      });
+      return true;
+    }
+    if (typeof window === 'undefined' || !this.assignment) return false;
+    try {
+      // Free only, whatever the account could pay for: "Free models" never starts spending, and
+      // OpenRouter's free router (the fallback before a pick) has no price to compare against.
+      const { rankProviderModels } = await import('./suggestions/suggest');
+      const { nextSuggestion } = await import('./suggestions/rank');
+      const ranked = await rankProviderModels(error.provider as ProviderId, { freeOnly: true });
+      const next = nextSuggestion(ranked, { provider: error.provider, model: error.model });
+      if (!next || this.stopped) return false;
+      this.freeModelPick = next.model.id;
+      this.onProgress?.('model_switched', {
+        provider: next.provider,
+        fromModel: error.model,
+        toModel: next.model.id,
+        reason: switchReason(error.errorCategory),
+        outcome: outcomeForStop(error.errorCategory),
+      });
+      return true;
+    } catch (err) {
+      logger.warn('[MultiAgentOrchestrator] Could not move to another free model:', err);
+      return false;
+    }
+  }
+
+  /**
+   * What the stopped card offers beyond the error, for browser runs: the live allowance when the
+   * provider publishes one, the other connected providers to continue on, and a model to try on
+   * the same provider. All suggestions; nothing is switched here.
+   */
+  private async describeStop(error: ProviderApiError): Promise<Record<string, unknown>> {
+    const given = error.timing ?? {};
+    const timing = {
+      ...(given.retryAfterMs !== undefined ? { retryAfterMs: given.retryAfterMs } : {}),
+      ...(given.resetAt !== undefined ? { resetAt: given.resetAt } : {}),
+    };
+    if (this.serverContext || typeof window === 'undefined') return timing;
+    const provider = error.provider as ProviderId;
+    const spent = error.errorCategory === 'daily_limit' || error.errorCategory === 'credit_exhausted';
+    try {
+      const { fetchProviderStatus } = await import('./provider-status');
+      const { alternativesTo, nextModelAfter } = await import('./suggestions/suggest');
+      const onFreeModels = isFreeModels(this.assignment?.agent.model);
+      const [status, alternatives, sameProvider] = await Promise.all([
+        spent ? fetchProviderStatus(provider, configManager.getProviderApiKey(provider) ?? '') : Promise.resolve(undefined),
+        spent ? alternativesTo(provider) : Promise.resolve([]),
+        // A spent allowance or credit is the account's, so another model on the same provider would
+        // stop the same way: the free entry below, other providers or connecting one are what can help.
+        // On "Free models" the rotation already tried the next one, so there is nothing to suggest.
+        spent || onFreeModels ? Promise.resolve(undefined) : nextModelAfter({ provider, model: error.model }).catch(() => undefined),
+      ]);
+      // Out of credit on a provider with free models: the free entry is the natural thing to try.
+      const tryFree = error.errorCategory === 'credit_exhausted' && FREE_MODELS_PROVIDERS.has(provider) && !onFreeModels;
+      const suggestion = tryFree
+        ? { provider, model: FREE_MODELS_ID }
+        : sameProvider;
+      return {
+        ...timing,
+        ...(status ? { quota: status.quota } : {}),
+        alternatives,
+        ...(suggestion ? { suggestion } : {}),
+      };
+    } catch {
+      return timing;
+    }
+  }
+
+  private getProviderConfig(): { provider: string; apiKey: string; model: string; baseUrl: string; customHeaders?: Record<string, string> } {
     if (this.serverContext) {
       const cfg = this.getConfig();
       const provider = cfg.getSelectedProvider();
-      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: cfg.getProviderModel(provider) || this.model || 'default-model', baseUrl: '' };
+      const serverModel = cfg.getProviderModel(provider) || this.model || 'default-model';
+      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: isFreeModels(serverModel) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : serverModel, baseUrl: '' };
     }
     const agent = this.assignment?.agent;
     const provider = (agent?.provider ?? configManager.getSelectedProvider()) as ProviderId;
     const providerConfig = getProvider(provider);
     const apiKey = configManager.getProviderApiKey(provider);
-    const model = agent?.model || configManager.getProviderModel(provider) || this.model || undefined;
+    const chosen = agent?.model || configManager.getProviderModel(provider) || this.model || undefined;
+    const model = isFreeModels(chosen) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : chosen;
     if (providerConfig.apiKeyRequired && !apiKey && !providerConfig.usesOAuth) {
       throw new Error(`API key not configured for provider: ${provider}`);
     }
-    return { provider, apiKey: apiKey || '', model: model || 'default-model', baseUrl: providerConfig.baseUrl || '' };
+    return {
+      provider,
+      apiKey: apiKey || '',
+      model: model || 'default-model',
+      baseUrl: providerConfig.baseUrl || '',
+      ...(providerConfig.customHeaders ? { customHeaders: providerConfig.customHeaders } : {}),
+    };
   }
 
   private resolveCompactionLimit(): number {
+    // A local model is loaded with the provider's context length; nothing may exceed it.
+    return boundCompactionLimit(this.resolveUnboundedCompactionLimit(), this.getLocalContextLength());
+  }
+
+  private resolveUnboundedCompactionLimit(): number {
     const { provider, model } = this.getProviderConfig();
     // Assignment-level limit takes precedence over per-provider config
     const userLimit = this.assignment?.compactLimit ?? this.getConfig().getCompactionLimit(provider);
@@ -935,12 +1158,29 @@ export class MultiAgentOrchestrator {
     return MultiAgentOrchestrator.DEFAULT_COMPACTION_LIMIT;
   }
 
+  /** The context length a local provider runs with; undefined for cloud providers. */
+  private getLocalContextLength(): number | undefined {
+    const { provider } = this.getProviderConfig();
+    if (!getProvider(provider as ProviderId).isLocal) return undefined;
+    return resolveLocalContextLength(this.getConfig().getLocalContextLength?.(provider));
+  }
+
   private resetErrors(): void {
     if (!this.serverContext) resetRuntimeErrors();
   }
 
   private drainErrors() {
     return this.serverContext ? [] : drainRuntimeErrors();
+  }
+
+  /** Remove trailing user messages that never got a reply. True when any were removed. */
+  private dropUnansweredMessages(conversation: ConversationNode): boolean {
+    let dropped = false;
+    while (conversation.messages.length > 0 && conversation.messages[conversation.messages.length - 1].role === 'user') {
+      conversation.messages.pop();
+      dropped = true;
+    }
+    return dropped;
   }
 
   private addMessage(conversationId: string, message: AgentMessage): void {
@@ -963,10 +1203,11 @@ export class MultiAgentOrchestrator {
     return id;
   }
 
-  private async recordAutoCheckpoint(description: string): Promise<Checkpoint | null> {
+  private async recordAutoCheckpoint(description: string, label: CheckpointLabel): Promise<Checkpoint | null> {
     if (this.serverContext) return null;
     const checkpoint = await checkpointManager.createCheckpoint(this.projectId, description, {
       kind: 'auto',
+      label,
       baseRevisionId: saveManager.getSavedCheckpointId(this.projectId),
     });
     this.onProgress?.('checkpoint_created', { checkpointId: checkpoint.id, description, timestamp: checkpoint.timestamp });

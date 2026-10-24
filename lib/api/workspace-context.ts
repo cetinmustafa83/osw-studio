@@ -40,3 +40,27 @@ export async function getWorkspaceContext(
   await adapter.init();
   return { session, workspaceId, adapter };
 }
+
+/**
+ * Check a higher role once the request is known to need one, for a route that first answers what
+ * any member may know (a delete reports 404 for something never synced before asking for editor).
+ */
+export function requireWorkspaceRole(context: WorkspaceContext, role: 'owner' | 'editor' | 'viewer'): void {
+  verifyWorkspaceAccess(context.session.userId, context.workspaceId, role);
+}
+
+/**
+ * Owner-only guard for a workspace route that has no adapter to open.
+ *
+ * Separate from `getWorkspaceContext` because the settings surfaces this guards, mail and members,
+ * read the system database rather than the workspace's own, so opening the workspace adapter would
+ * be work that is never used.
+ */
+export async function requireWorkspaceOwner(
+  params: Promise<{ workspaceId: string }>
+): Promise<{ session: SessionData; workspaceId: string }> {
+  const session = await requireAuth();
+  const { workspaceId } = await params;
+  verifyWorkspaceAccess(session.userId, workspaceId, 'owner');
+  return { session, workspaceId };
+}

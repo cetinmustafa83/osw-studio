@@ -37,6 +37,8 @@ export interface SystemUser {
   display_name: string | null;
   is_admin: number;
   active: number;
+  /** 0 shows the simple view: projects and deployments, and a project opens in quick edit. */
+  studio_view: number;
   default_workspace_id: string | null;
   created_at: string;
   updated_at: string;
@@ -69,6 +71,17 @@ const ROLE_LEVELS: Record<string, number> = { viewer: 1, editor: 2, owner: 3 };
 // ---------------------------------------------------------------------------
 // Database init
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether the system database file is already there.
+ *
+ * getSystemDatabase() creates it on first call, so boot-time maintenance that only wants to read
+ * existing workspaces asks this first — a browser-mode install has no system database and must not
+ * acquire one merely by starting.
+ */
+export function systemDatabaseExists(): boolean {
+  return fs.existsSync(path.join(getDataDir(), 'system.sqlite'));
+}
 
 /**
  * Get the system database connection (singleton)
@@ -114,9 +127,9 @@ function initSystemSchema(db: Database.Database): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       owner_id TEXT NOT NULL,
-      max_projects INTEGER NOT NULL DEFAULT 3,
-      max_deployments INTEGER NOT NULL DEFAULT 1,
-      max_storage_mb INTEGER NOT NULL DEFAULT 100,
+      max_projects INTEGER NOT NULL DEFAULT 9999,
+      max_deployments INTEGER NOT NULL DEFAULT 9999,
+      max_storage_mb INTEGER NOT NULL DEFAULT 99999,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (owner_id) REFERENCES users(id)
@@ -158,6 +171,54 @@ function initSystemSchema(db: Database.Database): void {
       attempts INTEGER NOT NULL DEFAULT 0,
       last_attempted_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS instance_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS workspace_mail (
+      workspace_id TEXT PRIMARY KEY,
+      -- Whether this workspace sends at all, and the state a workspace starts in. Off composes
+      -- nothing rather than queueing it up for later. Unlike the instance tier's switch, absence is
+      -- not a signal here: nothing provisions a workspace from an environment, so a row is only ever
+      -- written by an owner who was looking at the switch. See lib/mail/settings.ts.
+      enabled INTEGER NOT NULL DEFAULT 0,
+      mode TEXT NOT NULL DEFAULT 'instance',  -- 'instance' | 'own'
+      display_name TEXT,          -- instance mode only; overrides the From display name
+      smtp_host TEXT,
+      smtp_port INTEGER,
+      smtp_secure TEXT,           -- 'starttls' | 'ssl' | 'none'
+      smtp_user TEXT,
+      smtp_password TEXT,         -- own mode only; never returned to a client
+      from_address TEXT,          -- own mode only
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS email_outbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      -- Which workspace's mail settings send this. NULL = instance mail (e.g. an admin test).
+      -- Deliberately not a foreign key: a queued message names the transport that should carry it,
+      -- and a workspace deleted mid-flight should not silently drop mail already composed for it.
+      workspace_id TEXT,
+      to_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      body_html TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      -- 'delivered' mirrors webhook_outbox so the two queues read alike, but SMTP can only tell us
+      -- a mail server *accepted* the message; a later bounce arrives out of band and nothing reads
+      -- it. Treat this column as "handed off", never as "it reached a person".
+      delivered INTEGER NOT NULL DEFAULT 0,
+      delivered_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_attempted_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_email_outbox_pending ON email_outbox(delivered, attempts);
+    CREATE INDEX IF NOT EXISTS idx_email_outbox_workspace ON email_outbox(workspace_id);
   `);
 
   // Migration: add custom_domain column if missing (existing databases)
@@ -167,6 +228,35 @@ function initSystemSchema(db: Database.Database): void {
     db.prepare('ALTER TABLE deployment_routing ADD COLUMN custom_domain TEXT').run();
     db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_deployment_routing_domain ON deployment_routing(custom_domain)').run();
   }
+
+  // Migration: add workspace_mail.enabled if missing (existing databases). Existing rows take the
+  // column default of 0: they were written by a page that had no such switch on it, so they carry
+  // no decision to preserve, and off is the same holding state a workspace that has never been
+  // configured is already in.
+  try {
+    db.prepare('SELECT enabled FROM workspace_mail LIMIT 0').get();
+  } catch {
+    db.prepare('ALTER TABLE workspace_mail ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0').run();
+  }
+
+  // Migration: add users.studio_view if missing. Defaults to 1 so every account that predates the
+  // simple view keeps the studio it has been using; only a member added through the workspace users
+  // page is seeded with 0.
+  try {
+    db.prepare('SELECT studio_view FROM users LIMIT 0').get();
+  } catch {
+    db.prepare('ALTER TABLE users ADD COLUMN studio_view INTEGER NOT NULL DEFAULT 1').run();
+  }
+
+  // Migration: raise old restrictive workspace defaults (3/1/100) to generous values.
+  // Quota enforcement now runs in all server mode, not only managed mode, so workspaces
+  // created with the old defaults would hit limits their admin never chose. Managed
+  // instances are unaffected — the gateway sets explicit quotas on every workspace.
+  db.prepare(`
+    UPDATE workspaces
+    SET max_projects = 9999, max_deployments = 9999, max_storage_mb = 99999
+    WHERE max_projects = 3 AND max_deployments = 1 AND max_storage_mb = 100
+  `).run();
 }
 
 // ---------------------------------------------------------------------------
@@ -176,13 +266,18 @@ function initSystemSchema(db: Database.Database): void {
 /**
  * Create a new user. Returns the user ID.
  */
-export function createUser(email: string, passwordHash: string, displayName?: string): string {
+export function createUser(
+  email: string,
+  passwordHash: string,
+  displayName?: string,
+  studioView: number = 1
+): string {
   const db = getSystemDatabase();
   const id = randomUUID();
   db.prepare(`
-    INSERT INTO users (id, email, password_hash, display_name)
-    VALUES (?, ?, ?, ?)
-  `).run(id, email.toLowerCase().trim(), passwordHash, displayName || null);
+    INSERT INTO users (id, email, password_hash, display_name, studio_view)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(id, email.toLowerCase().trim(), passwordHash, displayName || null, studioView);
 
   enqueueEvent('user.created', { userId: id, email: email.toLowerCase().trim(), displayName: displayName || null });
 
@@ -217,11 +312,55 @@ export function getUserCount(): number {
 }
 
 /**
+ * Revoking the MCP grants that an access change has just invalidated.
+ *
+ * A grant records the user and workspace it was consented for, and nothing about it changes when
+ * that access goes away: the bearer token stays valid, the connector keeps answering `initialize`,
+ * and its refresh token keeps rotating. Tool calls do refuse — every tool re-checks access on each
+ * call — but the client is left holding a live connection where everything errors, and restoring
+ * access later silently resurrects it without a new consent screen.
+ *
+ * Written as SQL here rather than calling into lib/mcp/store: that module imports this one, so an
+ * import in this direction is a cycle. The tables are created lazily by initMcpSchema, so they may
+ * not exist yet on an instance where the connector has never been enabled.
+ *
+ * @param workspaceId Limits it to one workspace's grants; omitted, every grant the user holds goes,
+ *   which is what deactivating an account means.
+ */
+function revokeMcpGrantsFor(userId: string, workspaceId?: string): void {
+  const db = getSystemDatabase();
+  const present = db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mcp_grants'"
+  ).get();
+  if (!present) return;
+
+  const where = workspaceId ? 'user_id = ? AND workspace_id = ?' : 'user_id = ?';
+  const params = workspaceId ? [userId, workspaceId] : [userId];
+
+  const doomed = db.prepare(`SELECT id FROM mcp_grants WHERE ${where} AND revoked = 0`)
+    .all(...params) as { id: string }[];
+  if (doomed.length === 0) return;
+
+  // Both, because `revoked` is what every later check reads, and dropping the tokens stops a
+  // client holding one from being told anything about a grant that is no longer its business.
+  const revoke = db.prepare("UPDATE mcp_grants SET revoked = 1 WHERE id = ?");
+  const dropTokens = db.prepare('DELETE FROM mcp_tokens WHERE grant_id = ?');
+  const drop = db.transaction((ids: string[]) => {
+    for (const id of ids) {
+      revoke.run(id);
+      dropTokens.run(id);
+    }
+  });
+  drop(doomed.map(g => g.id));
+}
+
+/**
  * Deactivate a user (soft delete)
  */
 export function deactivateUser(id: string): void {
   const db = getSystemDatabase();
   db.prepare("UPDATE users SET active = 0, updated_at = datetime('now') WHERE id = ?").run(id);
+  revokeMcpGrantsFor(id);
   enqueueEvent('user.deactivated', { userId: id });
 }
 
@@ -231,7 +370,7 @@ export function deactivateUser(id: string): void {
 export function listUsers(): Omit<SystemUser, 'password_hash'>[] {
   const db = getSystemDatabase();
   return db.prepare(`
-    SELECT id, email, display_name, is_admin, active,
+    SELECT id, email, display_name, is_admin, active, studio_view,
            default_workspace_id, created_at, updated_at
     FROM users ORDER BY created_at DESC
   `).all() as Omit<SystemUser, 'password_hash'>[];
@@ -240,16 +379,23 @@ export function listUsers(): Omit<SystemUser, 'password_hash'>[] {
 /**
  * Update user properties
  */
-export function updateUser(id: string, updates: { display_name?: string; active?: number }): void {
+export function updateUser(id: string, updates: { display_name?: string; active?: number; password_hash?: string; is_admin?: number; studio_view?: number }): void {
   const db = getSystemDatabase();
   const setClauses: string[] = ["updated_at = datetime('now')"];
   const values: (string | number)[] = [];
 
   if (updates.display_name !== undefined) { setClauses.push('display_name = ?'); values.push(updates.display_name); }
   if (updates.active !== undefined) { setClauses.push('active = ?'); values.push(updates.active); }
+  if (updates.password_hash !== undefined) { setClauses.push('password_hash = ?'); values.push(updates.password_hash); }
+  if (updates.is_admin !== undefined) { setClauses.push('is_admin = ?'); values.push(updates.is_admin); }
+  if (updates.studio_view !== undefined) { setClauses.push('studio_view = ?'); values.push(updates.studio_view); }
 
   values.push(id);
   db.prepare(`UPDATE users SET ${setClauses.join(', ')} WHERE id = ?`).run(...values);
+
+  // The admin UI deactivates through here rather than through deactivateUser, so the grants have
+  // to go from here too.
+  if (updates.active === 0) revokeMcpGrantsFor(id);
 
   const updated = getUserById(id);
   if (updated) {
@@ -380,6 +526,7 @@ export function revokeWorkspaceAccess(userId: string, workspaceId: string): void
   const revokedUser = getUserById(userId);
   db.prepare('DELETE FROM workspace_access WHERE user_id = ? AND workspace_id = ?')
     .run(userId, workspaceId);
+  revokeMcpGrantsFor(userId, workspaceId);
 
   if (revokedUser) {
     enqueueEvent('workspace.access_revoked', { workspaceId, email: revokedUser.email });
@@ -395,6 +542,44 @@ export function getWorkspaceAccess(userId: string, workspaceId: string): Workspa
     .get(userId, workspaceId) as WorkspaceAccess | undefined;
 }
 
+export interface WorkspaceMember {
+  userId: string;
+  email: string;
+  displayName: string | null;
+  role: 'owner' | 'editor' | 'viewer';
+  studioView: number;
+  createdAt: string;
+}
+
+/**
+ * Everyone with access to a workspace, and the address to reach them at.
+ *
+ * Deactivated accounts are left out: a removed colleague cannot act on a notification, and their
+ * address is usually the first thing an employer turns off.
+ */
+export function listWorkspaceMembers(workspaceId: string): WorkspaceMember[] {
+  const db = getSystemDatabase();
+  const rows = db.prepare(`
+    SELECT wa.user_id, wa.role, wa.created_at, u.email, u.display_name, u.studio_view
+    FROM workspace_access wa
+    JOIN users u ON u.id = wa.user_id
+    WHERE wa.workspace_id = ? AND u.active = 1
+    ORDER BY wa.created_at ASC
+  `).all(workspaceId) as {
+    user_id: string; role: WorkspaceMember['role']; created_at: string;
+    email: string; display_name: string | null; studio_view: number;
+  }[];
+
+  return rows.map(row => ({
+    userId: row.user_id,
+    email: row.email,
+    displayName: row.display_name,
+    role: row.role,
+    studioView: row.studio_view,
+    createdAt: row.created_at,
+  }));
+}
+
 /**
  * Verify user has access to workspace, throws Error if not.
  * Admin users (is_admin=1) always have access.
@@ -405,12 +590,17 @@ export function verifyWorkspaceAccess(
   workspaceId: string,
   requiredRole: 'owner' | 'editor' | 'viewer' = 'viewer'
 ): void {
-  // Admin users always have access
-  const user = getUserById(userId);
-  if (user?.is_admin) return;
-
-  // Also allow legacy admin and desktop users
+  // Legacy admin and desktop principals first: they are ids without a users row, so the account
+  // lookup below would refuse them.
   if (userId === 'admin' || userId === 'desktop' || userId === 'instance-api') return;
+
+  // A deactivated account keeps every workspace_access row it had, so checking only those rows let
+  // a deactivated user keep working. That was survivable for a browser session, which dies with the
+  // cookie, but an MCP grant refreshes itself indefinitely with nobody present: offboarding someone
+  // left their connector with full access to the workspace. getUserById filters on active.
+  const user = getUserById(userId);
+  if (!user) throw new Error('Workspace access denied');
+  if (user.is_admin) return;
 
   const access = getWorkspaceAccess(userId, workspaceId);
   if (!access) throw new Error('Workspace access denied');
@@ -469,6 +659,22 @@ export function registerDeploymentRoute(deploymentId: string, workspaceId: strin
     INSERT OR REPLACE INTO deployment_routing (deployment_id, workspace_id, slug, custom_domain)
     VALUES (?, ?, ?, ?)
   `).run(deploymentId, workspaceId, slug || null, customDomain || null);
+}
+
+/**
+ * Register a deployment for routing only if it is not registered yet.
+ *
+ * Unlike registerDeploymentRoute this never rewrites an existing row, so it is safe to call from
+ * paths that do not know the deployment's slug or custom domain — INSERT OR REPLACE with a null
+ * slug would otherwise erase them. Used to make sure a deployment is resolvable to its workspace
+ * from the moment it exists, not only once it has been published.
+ */
+export function ensureDeploymentRoute(deploymentId: string, workspaceId: string): void {
+  const db = getSystemDatabase();
+  db.prepare(`
+    INSERT OR IGNORE INTO deployment_routing (deployment_id, workspace_id)
+    VALUES (?, ?)
+  `).run(deploymentId, workspaceId);
 }
 
 /**

@@ -5,8 +5,8 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { createSession } from '@/lib/auth/session';
-import { createUser, getUserByEmail, getUserCount, createWorkspace, setDefaultWorkspace, updateWorkspace } from '@/lib/auth/system-database';
+import { createSession, setSessionOnResponse } from '@/lib/auth/session';
+import { createUser, getUserByEmail, getUserCount, createWorkspace, setDefaultWorkspace } from '@/lib/auth/system-database';
 import { hashPassword } from '@/lib/auth/passwords';
 import { logger } from '@/lib/utils';
 import { getSystemDatabase } from '@/lib/auth/system-database';
@@ -59,26 +59,11 @@ export async function POST(request: NextRequest) {
     const workspaceName = displayName ? `${displayName}'s Workspace` : 'My Workspace';
     const workspaceId = createWorkspace(workspaceName, userId);
 
-    // First user gets unlimited workspace
-    if (isFirstUser) {
-      updateWorkspace(workspaceId, {
-        max_projects: 9999,
-        max_deployments: 9999,
-        max_storage_mb: 99999,
-      });
-    }
-
     setDefaultWorkspace(userId, workspaceId);
 
     const token = await createSession(userId, email, isFirstUser);
     const response = NextResponse.json({ success: true, userId, defaultWorkspaceId: workspaceId, defaultWorkspaceName: workspaceName });
-    response.cookies.set('osw_session', token, {
-      httpOnly: true,
-      secure: process.env.SECURE_COOKIES !== 'false' && process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      maxAge: 24 * 60 * 60,
-      path: '/',
-    });
+    setSessionOnResponse(response, token);
     return response;
   } catch (error) {
     logger.error('[API /api/auth/register] Error:', error);

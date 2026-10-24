@@ -6,9 +6,10 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getSQLiteAdapter } from '@/lib/vfs/adapters/server';
+import { resolveDeploymentByIdOrSlug } from '@/lib/vfs/adapters/deployment-adapter';
 import { executeFunction } from '@/lib/edge-functions/executor';
 import { FunctionRequest } from '@/lib/edge-functions/types';
+import { functionRequestHeaders, functionResponseHeaders } from '@/lib/edge-functions/http-boundary';
 import { logger } from '@/lib/utils';
 
 interface RouteParams {
@@ -41,24 +42,30 @@ async function handleRequest(
       );
     }
 
-    // Get adapter and initialize
-    const adapter = getSQLiteAdapter();
-    await adapter.init();
-
-    // Check if deployment exists — try UUID first, then slug
-    let deployment = await adapter.getDeployment?.(deploymentId) ?? null;
-    if (!deployment && adapter.getDeploymentBySlug) {
-      deployment = await adapter.getDeploymentBySlug(deploymentId);
-    }
-    if (!deployment) {
+    // Check if deployment exists — try UUID first, then slug. Resolved through deployment_routing
+    // so the lookup reaches the workspace database that owns it; this endpoint is called by
+    // published sites and has no workspace in its URL.
+    const resolved = await resolveDeploymentByIdOrSlug(deploymentId);
+    if (!resolved) {
       return NextResponse.json(
         { error: 'Deployment not found' },
         { status: 404 }
       );
     }
+    const { adapter, deployment } = resolved;
 
     // Use the actual deployment ID for subsequent lookups (in case we matched by slug)
     const resolvedDeploymentId = deployment.id;
+
+    // An unpublished deployment is off traffic, and that has to include this endpoint. The
+    // published pages are gone but the id stays addressable, so without this check a site taken
+    // down still runs code and writes to its database for anyone holding the URL.
+    if (!deployment.publishedAt) {
+      return NextResponse.json(
+        { error: 'Deployment is not published' },
+        { status: 404 }
+      );
+    }
 
     if (!deployment.databaseEnabled) {
       return NextResponse.json(
@@ -122,24 +129,7 @@ async function handleRequest(
       query[key] = value;
     });
 
-    // Build headers (filter sensitive ones)
-    const headers: Record<string, string> = {};
-    const safeHeaders = [
-      'accept',
-      'accept-language',
-      'content-type',
-      'content-length',
-      'origin',
-      'referer',
-      'user-agent',
-      'x-requested-with',
-      'cookie',
-    ];
-    request.headers.forEach((value, key) => {
-      if (safeHeaders.includes(key.toLowerCase())) {
-        headers[key.toLowerCase()] = value;
-      }
-    });
+    const headers = functionRequestHeaders(request.headers);
 
     // Build function request
     const functionRequest: FunctionRequest = {
@@ -153,6 +143,15 @@ async function handleRequest(
 
     // Execute function
     const result = await executeFunction(fn, functionRequest, deploymentDb);
+
+    // Surface the sandbox's own console output when the call went wrong. Without this the
+    // function's `console.error` is collected and dropped, so an upstream 401 or 404 reaches the
+    // caller as nothing but the function's own generic error message.
+    if (result.logs.length > 0 && (result.error || result.response.status >= 400)) {
+      logger.warn(
+        `[Edge Functions] ${fn.name} (${result.response.status}) output:\n${result.logs.join('\n')}`
+      );
+    }
 
     // Log execution (async, don't await)
     try {
@@ -168,10 +167,7 @@ async function handleRequest(
     }
 
     // Build response
-    const responseHeaders = new Headers();
-    Object.entries(result.response.headers).forEach(([key, value]) => {
-      responseHeaders.set(key, value);
-    });
+    const responseHeaders = functionResponseHeaders(result.response.headers);
 
     // Add timing header
     responseHeaders.set('X-Execution-Time', `${Date.now() - startTime}ms`);
@@ -200,9 +196,25 @@ async function handleRequest(
   }
 }
 
+/**
+ * Every response, refusals included. A function may answer `text/html`; opened as a page, that
+ * document must not run with the origin it was served from, which can be the studio's. Callers
+ * using fetch are unaffected: a CSP sandbox applies only to documents.
+ */
+function withDocumentGuard(
+  handler: (request: NextRequest, context: RouteParams) => Promise<NextResponse>
+) {
+  return async (request: NextRequest, context: RouteParams) => {
+    const response = await handler(request, context);
+    response.headers.set('Content-Security-Policy', 'sandbox');
+    response.headers.set('X-Content-Type-Options', 'nosniff');
+    return response;
+  };
+}
+
 // Export handlers for all HTTP methods
-export const GET = handleRequest;
-export const POST = handleRequest;
-export const PUT = handleRequest;
-export const DELETE = handleRequest;
-export const PATCH = handleRequest;
+export const GET = withDocumentGuard(handleRequest);
+export const POST = withDocumentGuard(handleRequest);
+export const PUT = withDocumentGuard(handleRequest);
+export const DELETE = withDocumentGuard(handleRequest);
+export const PATCH = withDocumentGuard(handleRequest);

@@ -6,6 +6,380 @@ Welcome to OSW Studio! This page highlights the latest features and updates.
 
 ---
 
+## v1.106.0 - Safer Previews and Published Sites (2026-10-11)
+
+A project's code now runs apart from the studio. The preview is sandboxed, so a project you didn't write, or AI output steered by a page it read, can no longer read the API keys the studio stores in your browser. In Server Mode and the desktop app, published sites can be kept apart too, so their scripts can't act as you in the studio.
+
+### Security
+- **Update your own copies**: if you run your own copy of OSW Studio (Server Mode, the desktop app, or a copy of the Space), please update to v1.106.0. If you've previewed projects you didn't write (not including built-in templates), consider replacing the provider API keys you've used. If your Server Mode install hosts sites other people write, also give sites their own address; see Server Mode › Where Published Sites Are Served
+
+### Preview
+- **Each project keeps its own storage**: `localStorage`, `sessionStorage` and cookies in the preview belong to that project, and last until you reload or close the studio
+
+### Server Mode and desktop
+- **Published sites on their own address**: the desktop app serves them on a second local port; a self-hosted install sets `SITES_ORIGIN` or uses subdomains, and the Deployments view warns until it does
+- **Deleting a project no longer takes its deployment with it**: a project a deployment uses can't be deleted, and a deployment whose project is gone stays listed so you can point it at another one
+- **Changing a deployment's project is a setting**: save it, then Republish when you're ready. It used to republish straight away
+- **Deletes check with the server first**: if the server refuses one, for example because your session expired, the local copy is kept too
+
+### Models
+- **OpenRouter refusals say what happened**: a request OpenRouter flagged, or a model it won't serve here, stops with that reason and a different model to try, instead of saying your key was refused
+- **"Free models" shows which model is answering**: in server-side runs it also stays on one model until that model fails, instead of changing with every request
+
+---
+
+## v1.105.0 - Finnish, Korean and an Improved First Use Experience (2026-10-06)
+
+OSW Studio's interface is now available in Finnish and Korean as well as English; choose a language in Settings › Appearance or from the language menu at the bottom of the sidebar. Getting started is simpler too: an empty chat offers ways to connect a model, including signing in with OpenRouter instead of copying a key, and the guided tour is offered rather than started for you. The agent's instructions, your project's content and the guided tour stay in English.
+
+### Languages
+- **Finnish and Korean**: every screen, with dates, numbers and costs written for your language; switching keeps your open project
+
+### First use
+- **Sign in with OpenRouter**: from an empty chat or Settings › Connections, with no key to copy
+- **Free models for a new OpenRouter account**: an account that has never bought credit starts on "Free models", which uses the best-scoring free model and moves to another when one is busy
+- **The guided tour is offered, not started**: a card on your first visit offers the tour, or a project to start in
+- **A limit stops the task with ways to continue**: the card shows the provider's own count and reset time where it publishes them, and suggests another model or a connected provider; the model only changes if you pick one
+- **Pollinations and Vercel AI Gateway**: both are now built-in providers
+
+### Templates
+- **The Blog template works when published**: registering, signing in and commenting on a published Blog failed
+
+### Image generation
+- **Newer OpenRouter image models work**: models such as Qwen Image 3, which only OpenRouter's Image API serves, failed every time
+- **Image generation in server-side runs**: a run on the server could not generate images even with an image model set; your browser now generates them for it
+
+### Server Mode
+- **Security fixes for self-hosted instances**: published-site file serving, what an edge function can see of a visitor's cookies, and which addresses its `fetch` can reach. Update a self-hosted instance
+
+---
+
+## v1.104.0 - Binary Files Over the Connector (2026-09-29)
+
+An agent connected over MCP can now put an image, a font or any other binary file into a project, and read one back out. The connector could only move text before, so an outside agent could write your HTML and CSS but could not add a logo or a self-hosted font; you had to add those yourself in the File Explorer. This needs Server Mode or the desktop app, like the rest of the connector.
+
+### Files over the connector
+- **Small files go inline, large ones by URL**: an agent sends the bytes directly, or takes a one-time URL and moves the file with `curl`
+- **Both directions report a `sha256`**: an agent can check it against the file on its own disk, and text sent under an image's name is refused
+- **Shell commands point at the right tool**: a `cat` or a redirect that cannot handle a binary file now says which tool can
+
+### Preview
+- **Self-hosted fonts appear in the preview**: a stylesheet's `url("./font.woff2")` now resolves from its own folder. These already worked when published
+
+### Publishing
+- **SEO settings fill in what a page is missing**: a page with its own title or description keeps it, and pages without one get the setting. Before, a page could end up with two titles
+- **OG Title, OG Description and the Twitter card type are used**: all three were ignored when publishing, and the card was always the large one
+
+### Storage limits
+- **A limit applies to everything that writes**: where your instance sets one, publishing and every file write count against it, not just a project push
+- **Deleting frees the space at once**: a removed project or deployment stops counting immediately, instead of after a delay
+
+---
+
+## v1.103.0 - Built-in MCP Server (2026-09-24)
+
+Claude Code, Claude Desktop and anything else that speaks MCP can now work inside one of your workspaces: create projects, read and write their files, run OSW Studio's own agent and follow what it does, publish and unpublish deployments, and read their analytics. OSW Studio runs the MCP server itself, with nothing to install: you connect a client by signing in and approving what it may do, with no key to paste. This needs Server Mode or the desktop app, and whoever runs the instance has to switch it on; browser mode has no server to connect to.
+
+### The connector
+- **You approve it in the app**: sign in, pick one workspace, and choose what it may do from what your role allows
+- **Running the agent needs a tab open**: OSW Studio's own agent runs in your browser, so a task asked for through the connector needs OSW Studio open on that workspace and signed in to the same account
+- **What it cannot do**: delete a project, add or remove people, or read back a secret's value or your provider keys
+- **You can cut it off**: Settings lists every connected client with when it was last used, and Disconnect ends it. Losing access to that workspace, or having the account deactivated, ends it too
+- **Its work appears as it happens**: a project it creates or changes shows up in an open tab without a reload, with a banner saying which client is working
+
+### Deployments
+- **Unpublish**: takes a site off the internet, removes the files it was serving, and stops its functions and scheduled jobs. The Published toggle never did this, so a deployment switched off in settings kept serving
+
+### Syncing and saving
+- **Keep both**: when a project has changed on the server and on this device, you can copy yours to "{name} (local draft)" and pull the server's, instead of losing one of them
+- **Opening a project leaves it as you left it**: it used to restore the last save when you opened it, which could throw away work done since. Discard still restores it, when you ask
+
+---
+
+## v1.102.0 - Images from a ChatGPT Subscription (2026-09-15)
+
+If you have a ChatGPT subscription, the agent can now generate images with it: pick a GPT Image 2 quality under Image generation in Models and it works like any other image model, with no separate key. The rest of this release is about a task ending honestly instead of leaving you with a button that does nothing: an expired HuggingFace sign-in says so and asks you to sign in again, an error the provider will always refuse ends the task with Retry rather than pausing, and Continue only appears where it can resume something.
+
+### Image generation
+- **GPT Image 2 through ChatGPT**: three quality tiers under Image generation in Models, on your subscription rather than a key
+- **Stop means stop**: stopping a task cancels an image still being generated, and a generation that never answers gives up after two minutes instead of holding the task open
+
+### When a task hits a wall
+- **An expired HuggingFace sign-in**: dropped instead of sent, with a message that says so; Settings shows HuggingFace as disconnected so you can sign in again
+- **Errors a retry cannot fix**: an unknown model, an unsupported tool call, a request too long for the model, or spent free credits end the task with Retry, instead of pausing on a Continue that would fail the same way
+- **Continue only where it works**: the button no longer shows on a Server Mode run, where it could not resume anything
+
+### Custom domains (Server Mode)
+- **The other www form redirects**: a site stored as `sweetcandies.com` now answers at `www.sweetcandies.com` with a redirect and its own certificate, and the other way round, once that name's DNS also points at the server. Before, the unstored form failed to connect
+
+### A question after you stop
+- **Why did you stop?**: one tap on a short list, or dismiss it; shown only when anonymous analytics are on, and it is how the next thing to improve gets chosen
+
+## v1.101.0 - Quick Edit and the Simple View (2026-09-13)
+
+Quick edit is a smaller way to change a project: chat, preview and the Inspector, with no file tree and no code editor. You ask for a change, watch it land in the preview, and save when you are happy. What the agent did comes back as a couple of lines you can open, rather than a transcript to read.
+
+The simple view makes that the whole app, for handing a project to someone who did not build it. They get Projects, Deployments and Docs, a project opens straight into quick edit, and the suggestion pills you set in project settings are waiting there: pick "Add an article", say what it should say, save. In Server Mode a workspace owner can add people to their own workspace and start them in the simple view.
+
+Quick edit from a project's menu needs Server Mode. The simple view works in both.
+
+### Quick edit
+- **Chat, preview and the Inspector**: the Inspector opens from the rail when you want to look at an element
+- **A summary instead of a transcript**: what the agent read, edited and ran, in a line or two you can open for the detail
+- **Undo and redo**: step back and forward through the project's checkpoints without opening the studio
+- **Your project's own suggestion pills**: the ones set in project settings, still following the page you are looking at
+
+### Handing a project to someone else
+- **The simple view is each person's own setting**: in Appearance settings, kept on the account in Server Mode and on the device in browser mode
+- **A shorter menu**: Projects, Deployments, Docs and their own settings. Templates, Skills and Interviews are not in it
+- **An owner runs their own workspace's people**: add someone by email, start them in the studio or the simple view, remove them later
+
+### Screenshots
+- **Show the agent what you are looking at**: the attach menu takes a screenshot of the preview and sends it with your message, on a model that reads images
+- **Thumbnails look like the site again**: the browser paints them now, so current colour formats and gradients come out as they do on screen instead of flat grey
+
+### Fixes
+- **"Edited on another device" when no other device was involved**: an ordinary edit could make the next sync report a conflict
+
+---
+
+## v1.100.0 - Contextual Chat Suggestions and Project Links (2026-09-05)
+
+A chat suggestion can now be limited to the pages it applies to, so the prompts above the chat box follow the preview: "Update the hero" on the front page, "Add a new article" on an article. You pick the pages per suggestion in project settings, and unscoped suggestions fill the remaining slots so a general action stays reachable everywhere. They still only appear on the first message of a conversation.
+
+In Server Mode a project also has its own link now, and deployment lists show how many review comments are still open.
+
+### Chat suggestions
+- **Pages per suggestion**: pick a page or a directory from the project, or write a pattern by hand
+- **The suggestions menu is always there**: the `…` button stays even when nothing is hidden behind it, and Manage suggestions goes straight to the editor
+
+### Deployments
+- **Open review comments show on the list**: a count against each deployment, and clicking it opens that deployment's Review tab
+
+### Getting around
+- **A project has its own link in Server Mode**: reload or share the address to land back in the project, and Back returns to the page you came from
+- **Lists stay usable in a narrow window**: columns fold away by priority, and a row's buttons move into its menu instead of vanishing
+
+### Providers
+- **Custom endpoints can send extra headers**: name/value pairs for gateways that need a tenant or routing header, sent with both chat and model discovery
+
+### Fixes
+- **Provider fields accept typing inside a project again**: adding a custom provider from the workspace gave you fields you could click but not type into
+- **A workspace address is refused to anyone not in that workspace**: any signed-in user could load another workspace's page and get the empty shell
+- **Retries and analytics dates on a non-UTC server**: webhook retries ran at the wrong time, and analytics ranges lost the boundary day
+
+---
+
+## v1.99.0 - Review Mode (2026-08-30)
+
+You can now send someone a private link to a published site and have them comment on it directly, with no account and nothing to install. They walk the site and leave comments on the things they mean, and you read, reply and resolve from the deployment's Review tab. Turning review mode on is what makes publishing write that second, private copy; the live site is untouched and never carries the comment widget.
+
+Review mode needs Server Mode, and the review copy is whatever you last published rather than a live view of your editor.
+
+### Reviewing
+- **A private copy of the published site**: written when you publish, at its own address, with the public site unchanged
+- **Comments stick to the element**: a client clicks the heading or image they mean, and the comment stays pinned to it
+- **No account for the reviewer**: they type a name the first time they comment, and that is all
+- **Optional password and closing date**: set either on the deployment, or leave the address open to anyone holding it
+- **Replies and resolve from the studio**: the Review tab lists every thread, and Show opens the review copy on that comment
+
+### Email
+- **A digest once the comments stop**: one message covering everything new, sent after fifteen quiet minutes, or within two hours if the comments keep coming
+- **The instance's mail server, or the workspace's own**: plain SMTP, so anything that speaks it works. No vendor integration and no OAuth
+- **Anyone can stop their own notifications**: every message carries an unsubscribe link
+
+---
+
+## v1.98.0 - Table Views and Layout Consistency (2026-08-29)
+
+Lists open as tables now: projects, templates, skills, interviews, deployments, users and workspaces, with the details the cards showed lined up in columns. The pages around them were rebuilt on one layout, so each starts with its name and groups its content into labelled cards. Deployment settings moved out of a modal into a full page.
+
+### Lists
+- **Table or cards, remembered per list**: Projects, Templates, Skills, Interviews and Deployments keep whichever you last used; Users and Workspaces are table only
+
+### Around the app
+- **Settings in labelled cards**: Appearance, Data and all six deployment settings tabs, instead of one long column of fields
+- **One highlight for anything selected**: switches, tabs, the table/card toggle and the deployment side nav share the same muted orange
+
+### Deployments
+- **Settings are a full page**: general, scripts, CDN, SEO, analytics, compliance and the backend tools behind one side nav
+- **Clicking a the deployment item opens it**: the whole card, replacing the Settings item in its menu
+
+### Server mode
+- **The assistant can search the web while it builds**: searches run through your browser, and the server finishes them if you close the tab
+- **A command that needs approval pauses the run**: it offers Allow or Deny when you come back, instead of being refused outright
+
+---
+
+## v1.97.0 - Unified Settings and Provider Pricing (2026-08-23)
+
+All settings are in one place now: connections, models, templates, appearance, cost tracking, permissions and data, reachable from the sidebar or a deep link. Cost tracking also works for every cloud provider, not only OpenRouter and HuggingFace; the model selector shows capabilities (vision, function calling, reasoning) for providers that previously returned bare model IDs.
+
+### Settings
+- **One pane, seven sections**: Connections, Models, Templates, Appearance, Cost Tracking, Permissions, Data
+- **Reachable from the sidebar**: sub-items listed under the Settings menu item, or from a flyout when the sidebar is collapsed
+- **Old deep links still work**: `?settings=application` maps to Appearance, `?settings=model` maps to Models
+
+### Cost tracking
+- **Pricing data for all cloud providers**: Anthropic, OpenAI, Gemini, Groq, DeepSeek, HuggingFace, MiniMax, ZhiPu, SambaNova. Fetched from models.dev on first use and cached for the session
+- **Model capabilities filled in from models.dev**: vision support, function calling, reasoning, context length. Providers that only return a list of model IDs (DeepSeek, MiniMax, ZhiPu) now show these details in the model selector
+
+### Sidebar
+- **Flyout sub-menu on collapsed sidebar**: hovering a menu item that has sub-items shows them in a floating panel, without expanding the sidebar
+
+---
+
+## v1.96.0 - Direct Editing for Static and Handlebars runtimes (2026-08-19)
+
+Selecting an element in the preview now puts a small toolbar on it: retype its text, swap its image, or open the Inspector for its spacing, type, colour and borders. Each of those used to mean writing a prompt and waiting for the agent. Style changes are written to a new `/overrides.css` in the project, so they export and publish with everything else.
+
+### In the preview
+- **A toolbar on the element you select**: Style, Edit text or Replace image, and a button to send the element to the agent instead
+- **Retype text on the page**: click, type, done. Text with a link or other tags inside it, or text that comes from a template, can't be edited this way and says so
+- **Swap an image**: pick one already in the project, or upload a new one
+
+### In the Inspector
+- **An Elements tab**: the page listed as a tree, each entry labelled with the file it came from, for picking hard to focus elements
+- **A Styles tab**: the selected element's spacing, type, colour and borders, with a section for editing its text or image
+- **Colours**: pick one the project already uses, or set your own
+- **When a change doesn't take, the panel says which rule beat it**: and offers to have the agent fix the stylesheet
+
+### Worth knowing
+- **Selecting an element does not automatically attach it as context to the next chat message**: the toolbar now has a button for attaching it to the chat panel
+
+In React, Vue, Svelte and Preact projects there is no toolbar: those pages are built in the browser, so there is no file to point at. Selecting an element there still attaches it to the next message, as before.
+
+---
+
+## v1.95.0 - Large Projects (2026-08-14)
+
+A project of several hundred pages works in the editor now; the preview used to give up with "Compile timed out after 30000ms" before it could render anything. In Server Mode, publishing a project full of images no longer puts a second copy of them on the server. It also closes a hole that let a published project write files outside its own directory, which is reason enough to take this one if you self-host.
+
+### Server Mode
+- **A published site shares its images with the project**: a 100MB project took about 233MB once published, and now stays near 100MB as you push it again
+- **A second deployment of the same project adds almost nothing**: it links the same files instead of copying them again
+- **The storage figure counts what is actually used**: a file shared between a project and its deployments is counted once, not once for each
+
+### If you self-host
+- **A publish could write outside its deployment folder**: a crafted file path escaped it, and on an instance holding several workspaces that reached the others. It has been there since Server Mode shipped, and pushes carrying such a path are now refused
+- **Deleting a workspace takes its published sites down**: their files were left on disk and kept being served after the workspace was gone
+- **Back up `data/workspaces/{id}/` whole, not just the `.sqlite` file**: images live beside the database now, and a database restored without its `blobs/` folder comes back with every image empty
+- **Roll forward rather than back**: a build older than this one reads the new format as text, so downgrading after you have published would leave images broken
+- **The desktop app still copies**: it keeps its data and its published output in separate places, and sharing files needs both on one filesystem
+
+---
+
+## v1.94.0 - Housekeeping (2026-08-13)
+
+Text files the app did not recognise are stored and edited as text now: PHP, Java, SQL, YAML, shell scripts, SCSS, Dockerfile and the rest. Dropping one in used to store it as bytes, so it could not be opened or edited even though nothing about it was binary. The rest of the release is upkeep, plus three fixes.
+
+### Files
+- **Any text format, not only the ones on a list**: bring in a WordPress theme, a Java service or a folder of SQL migrations, edit them here, and run them wherever they belong. v1.90.0 made any file storable; this is about which ones count as text
+- **Files with no extension too**: `Dockerfile`, `Makefile`, `Procfile`, `LICENSE` and similar
+- **Highlighting to match**: the editor knows those languages now, along with `.jsx`, `.svelte`, `.vue` and `.hbs`, which were storable but shown as plain text
+
+### Fixes
+- **Publishing works in the desktop app**: it wrote into the install directory, which is read-only once the app is installed, so publishing failed or was discarded on the next upgrade
+- **Deploy starts a deployment for the project you pressed it from**: it used to leave you on the Deployments list with nothing selected, which is how a deployment ends up serving the wrong project
+- **The assistant waits when it asks you a question**: given no answer it would carry on, invent one, and build on it
+
+### Under the hood
+- **Next.js 16, and nothing known outstanding in `npm audit`**: down from seven advisories, one of them critical
+
+---
+
+## v1.93.0 - Templates and Publishing (2026-08-11)
+
+The template catalogue goes from twelve to twenty, and you can preview any of them before creating a project, instead of choosing from a name and a one-line description. The new ones cover kinds of project that had nothing before: a local business site, a one-person portfolio, a searchable map of your shops, two chat widgets, a task board, a wiki the assistant keeps current, and a Java service you build elsewhere. The other half of the release is what happens after you build: published React, Preact, Svelte and Vue sites no longer fetch their framework from a CDN, edge functions that call an external API work again after being broken outright, and a key set on a deployment stays set. The security fix below needs one action on projects you already made from the contact form template.
+
+### Templates
+- **Eight new ones**: Business Website, Portfolio & CV, Store Locator, LLM Wiki, Projects & Tasks, Guided Chat (replies written in advance, so no key and no server), AI Assistant (calls a model, needs Server Mode), and a Spring Boot REST API kit you edit here and build elsewhere
+- **LLM Wiki** implements [Andrej Karpathy's pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f): the assistant compiles what it reads into a searchable wiki, instead of re-reading your sources every time you ask
+- **The templates that already existed were rewritten**: Landing Page with Contact Form opened on "Build Something Amazing" over three emoji, and now has real prices, hours and copy, marked as placeholder
+
+### Choosing one
+- **Preview a template before you use it**: the eye button on any row opens it rendered, built through the same compiler the editor preview uses. Nothing is created until you select the template
+- **The template list is grouped by what a template is for**: creating a project means picking from Starter, Website, Workspace, App and Project Kit, rather than filtering by runtime before you know what any of them builds. Runtime is still shown on every row and still searchable
+- **Warned before, not after**: picking a Java, Python or Lua project, or a backend template in Browser mode, says what won't run here before the project exists
+- **Chat suggestions come from the template**: the row above the chat box offers "Write a post" on a blog, rather than the same generic starters on every project. Edit them under Settings > Project
+
+### Publishing
+- **No CDN in a published site**: React, Preact, Svelte and Vue projects used to fetch their framework from `esm.sh` on every visit and went blank when it was unreachable. It is compiled into the bundle now, and published output is minified, roughly a third smaller
+
+### Server Mode
+- **Edge functions can call an external API again**: any sandboxed function using `fetch` returned a 500, so the AI Assistant template above, and anything else talking to a model or a mail service, could not work at all
+- **A key you set on a deployment stays set**: secrets saved from a deployment's panel were wiped by the next publish and replaced with the project's copy, so a working key silently stopped working
+
+### Security
+- **The contact form template no longer publishes its own inbox**: it shipped an edge function returning the 50 most recent submissions, with names, email addresses and message bodies, to anyone who asked. New projects are clear. **A project you already made keeps its own copy, and republishing will not remove it**: delete the `list-messages` function in its Backend panel
+
+---
+
+## v1.92.0 - Files Out and Back (2026-08-06)
+
+The File Explorer can now download your files and folders as they sit, and read them back. Keep a copy in a git repository, edit it in VS Code or Claude Code, then import the result. Export as ZIP and Export as JSON on the Projects list are unchanged; those package a project, this hands you its contents.
+
+### Download
+- **The tree as it is**: Real paths, nothing compiled or renamed, dot-files like `.PROMPT.md` included
+- **What isn't a file comes too**: Runtime, entry point and global styles in a `project.json`; edge and server functions as editable `.js`. Secret values never leave; their names do, so an import knows what to ask for
+- **Steady between downloads**: Unchanged content downloads byte-identical every time, so a re-download diffs against your last commit as the work you did rather than noise
+
+### Import
+- **A zip or a folder**: Into the open project from the File Explorer, or as a new project from the Projects list
+- **Shown before it's applied**: What's new, what already exists, what's identical, and what can't come in with the reason. Existing files can be kept, replaced, or kept alongside the incoming copy
+- **Reversible**: A checkpoint is taken first, so the file changes undo in one step
+
+### Fixes
+- **Dropping a file onto a folder works**: Files dragged in from outside the app and dropped on a folder row were discarded silently. They now land at the top level of the project
+
+---
+
+## v1.91.0 - Template Browser (2026-08-01)
+
+Creating a project now starts with the template rather than the runtime. Every template, built-in and your own, sits in one searchable list with the runtime shown against each, so you no longer have to know what "Handlebars" or "Preact" means before seeing what you can build. Expanding a row shows the full description, author, license, tags, and a thumbnail if the template has one. There's also a new provider, and two fixes to the shell the agent runs its commands in.
+
+### Project creation
+- **No separate runtime picker**: Whichever template you choose sets the project's runtime. You can still change it later in project settings
+- **Runtime as a filter, not a gate**: Narrow the list by runtime if you want to, rather than having to pick one before seeing any templates. Search covers names, descriptions and tags
+
+### Connections
+- **DeepSeek**: Add a DeepSeek key under Connections and its models show up like any other provider's
+- **Providers listed alphabetically**: The provider list followed no particular order, which made a name hard to find
+
+### Agent
+- **Fewer failed shell commands**: The agent's shell now accepts `head -c`/`tail -c`, reports an unknown flag instead of mistaking its value for a filename, and recognises `;`, `&&`, `||` and `|` written without spaces around them
+
+---
+
+## v1.90.0 - Sync and File Handling (2026-07-31)
+
+Most of this release went into Server Mode sync. An imported project no longer sits there marked "Local newer" after it has already been pushed, and edits that only touch the project itself (a rename, a runtime change, a new thumbnail) now actually reach the server instead of quietly staying local. Project cards carry a badge when they're out of step, so you don't have to open Server Sync to find out. Projects can also hold any kind of file now, rather than the short list of types the app used to recognise. Three things that were broken on every Server Mode install are fixed too: built-in analytics, edge functions and scheduled functions were all looking in the wrong place. A security hole in the analytics endpoints is closed, and `.osws` backup and restore works again, which is worth reading the note on below if you keep backups.
+
+### Files
+- **Any file can live in a project**: Drop in audio, a web font, a PDF, a 3D model for three.js, a WASM module; the preview and published site serve them properly. Anything outside the recognised list used to be refused, and whatever got in by another route was treated as text and corrupted. Whether a file is text or bytes now follows what it contains rather than what it's called; anything already corrupted that way needs adding again
+
+### Backup & restore
+- **Restore works again**: The backup tool was reading and writing the wrong local database, so outside browser mode a restore reported success and did nothing, and export failed. Your data was never overwritten by this, but a backup file taken before this release is missing custom templates, skills, backend functions, secrets, and every image and font, so it's worth taking a fresh one
+- **Backups cover everything**: They follow the database's own contents now, rather than a fixed list that had fallen behind by seven data types. That includes your project secrets, which are stored unencrypted, so an `.osws` file can contain API keys. Treat one as sensitive and keep it to yourself
+
+### Templates
+- **Templates keep their images and fonts**: A template's binary files were written out empty, so they were gone when the template was imported, shared or used to create a project. Existing `.oswt` files and saved templates are missing that content and need re-creating from a project
+
+### Sync
+- **You can see when something is out of sync**: A badge on the project card and a count on the Server Sync entry, instead of having to open the dialog and check
+- **Imports stay synced**: An imported project that has been pushed no longer flips straight back to "Local newer"; opening a project is no longer treated as a change to it, so it also no longer jumps to the top of Recent Projects
+- **Catches up on what it used to miss**: Renaming a project, or changing its runtime, entry point or thumbnail, now reaches the server, and projects the server has fallen behind on are pushed on load, sending only the files that changed. Unsaved work and real conflicts are still left for you to resolve in Server Sync
+- **Images and fonts survive**: Background sync was sending binary files unencoded, replacing images and fonts on the server with empty files and storing them locally as text
+
+### Deployments
+- **Analytics, edge functions and scheduled functions work again**: All three are reached by deployment ID alone and were reading the wrong database, so settings raised "Deployment not found", published sites recorded nothing, edge functions 404'd and scheduled functions never ran
+- **The project picker stays current**: A project pushed through Server Sync shows up in deployment settings without reloading the page
+
+### Security
+- **Analytics endpoints check access**: They required a sign-in but never checked it was your deployment, and deployment IDs appear in every published page, so any signed-in user could read, export or delete another workspace's analytics
+
+---
+
 ## v1.89.0 - Free Web Search (2026-07-20)
 
 The agent can now search the web with no setup: DuckDuckGo is a built-in provider that needs no account or API key. For ChatGPT subscription users, the model picker also keeps itself current — it pulls the available GPT-5.5 and GPT-5.6 models straight from Codex instead of a fixed list.

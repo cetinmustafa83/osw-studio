@@ -1,10 +1,12 @@
 import { VirtualFileSystem } from '../vfs';
+import { FALLBACK_RUNTIME } from '@/lib/vfs/project-settings';
 import { VirtualFile, ProjectRuntime } from '../vfs/types';
 import { ProcessedFile, Route, CompiledProject } from './types';
 import Handlebars from 'handlebars';
 import { logger } from '@/lib/utils';
 import { beginCompilation, pushCompileError, commitCompilation } from './compile-errors';
 import { isRuntimeBundled } from '@/lib/runtimes/registry';
+import { injectProvenance } from './provenance';
 
 export class VirtualServer {
   private vfs: VirtualFileSystem;
@@ -18,13 +20,25 @@ export class VirtualServer {
   private partialsRegistered: boolean = false;
   private entryPoint: string;
   private runtime: ProjectRuntime;
+  private minify: boolean;
+  private provenance: boolean;
 
-  constructor(vfs: VirtualFileSystem, projectId: string, opts?: { deploymentId?: string; entryPoint?: string; runtime?: ProjectRuntime }) {
+  constructor(vfs: VirtualFileSystem, projectId: string, opts?: { deploymentId?: string; entryPoint?: string; runtime?: ProjectRuntime; minify?: boolean; provenance?: boolean }) {
     this.vfs = vfs;
     this.projectId = projectId;
     this.deploymentId = opts?.deploymentId;
     this.entryPoint = opts?.entryPoint || '/index.html';
-    this.runtime = opts?.runtime || 'handlebars';
+    // FALLBACK_RUNTIME rather than a literal: the features gated on the runtime answer the absent
+    // case from the same constant, so a project with none cannot be rendered as one thing and
+    // reasoned about as another.
+    this.runtime = opts?.runtime || FALLBACK_RUNTIME;
+    // Off unless a caller asks: the editor preview wants readable output, and
+    // only the paths that produce something a visitor downloads turn it on.
+    this.minify = opts?.minify === true;
+    // Preview-only element provenance. Off unless a caller asks: this instrumentation must never
+    // reach published output, and the publish, export and thumbnail paths all construct a
+    // VirtualServer in the same browser tab as the preview.
+    this.provenance = opts?.provenance === true;
     this.baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
 
     // Initialize Handlebars instance
@@ -106,7 +120,15 @@ export class VirtualServer {
       );
 
       for (const file of templateFiles) {
-        const content = file.content as string;
+        const raw = file.content as string;
+        // A partial is registered from its own file's raw text, which is what makes an element
+        // inside /templates/navigation.hbs name that file rather than the page that included it.
+        // Injected once per file, above the registration calls: the same string is registered
+        // under up to three names below. The runtime guard avoids scanning every /templates/*.hbs
+        // for a `static` project, where partials are never used.
+        const content = this.provenance && this.runtime === 'handlebars'
+          ? injectProvenance(raw, file.path)
+          : raw;
 
         // Extract path relative to /templates/
         // e.g., /templates/components/header.hbs → components/header
@@ -173,29 +195,23 @@ export class VirtualServer {
     const oldBlobUrls = new Map(this.blobUrls);
     const newBlobUrls = new Map<string, string>();
     const rawProcessedFiles: ProcessedFile[] = [];
+    // Built once and handed to every page. Each page used to read the project itself to answer
+    // whether a referenced path exists, which is a full content-bearing read per page.
+    const projectPaths: ReadonlySet<string> = new Set(files.map((file) => file.path));
     
     // First pass: Create blob URLs for all non-HTML files (images, JS, etc.)
     for (const file of files) {
-      let processedFile: ProcessedFile;
-      
       // Skip template files and HTML files in first pass
       if (file.type === 'template' || file.type === 'html' || file.type === 'css') {
         continue;
       }
-      
-      if (file.type === 'image' || file.type === 'video') {
-        processedFile = {
-          path: file.path,
-          content: file.content,
-          mimeType: file.mimeType
-        };
-      } else {
-        processedFile = {
-          path: file.path,
-          content: file.content as string,
-          mimeType: file.mimeType
-        };
-      }
+
+      // Content is passed through as-is, bytes or text alike.
+      const processedFile: ProcessedFile = {
+        path: file.path,
+        content: file.content,
+        mimeType: file.mimeType
+      };
       
       const contentHash = this.hashContent(processedFile.content);
       const previousHash = this.fileHashes.get(processedFile.path);
@@ -222,7 +238,7 @@ export class VirtualServer {
         continue;
       }
       
-      const processedFile = await this.processHTML(file, newBlobUrls);
+      const processedFile = await this.processHTML(file, newBlobUrls, projectPaths);
       
       const contentHash = this.hashContent(processedFile.content);
       const previousHash = this.fileHashes.get(processedFile.path);
@@ -311,11 +327,11 @@ export class VirtualServer {
     const entryPoint = detectBundleEntryPoint(files);
     if (!entryPoint) return files;
 
-    const result = await bundleProject({ files, entryPoint, runtime: this.runtime });
+    const result = await bundleProject({ files, entryPoint, runtime: this.runtime, minify: this.minify });
 
-    // Push errors through the compile-errors system
     for (const err of result.errors) {
-      pushCompileError(entryPoint, err);
+      const fileMatch = err.match(/^\[esbuild\] (\/[^:]+)/);
+      pushCompileError(fileMatch ? fileMatch[1] : entryPoint, err);
     }
 
     if (result.errors.length > 0) {
@@ -387,41 +403,99 @@ export class VirtualServer {
     return hash.toString(36);
   }
 
-  private async processHTML(file: VirtualFile, blobUrls?: Map<string, string>): Promise<ProcessedFile> {
+  private async processHTML(
+    file: VirtualFile,
+    blobUrls?: Map<string, string>,
+    projectPaths?: ReadonlySet<string>
+  ): Promise<ProcessedFile> {
     let content = file.content as string;
+
+    // The single shared HTML path for both runtimes, and so the only injection point for page
+    // content. For `handlebars` the injected string is what gets compiled below, so a `{{#each}}`
+    // copies the attribute onto every rendered instance and the offsets stay the template's.
+    // Injecting again inside processHandlebarsTemplates would double-tag every element, the second
+    // attribute carrying offsets shifted by this pass.
+    if (this.provenance) {
+      content = injectProvenance(content, file.path);
+    }
 
     // Only run Handlebars for the handlebars runtime; skip /output/ files (script-generated)
     if (this.runtime === 'handlebars' && !file.path.startsWith('/output/')) {
       content = await this.processHandlebarsTemplates(content, file.path);
     }
-    
+
     // Then process internal references with available blob URLs
-    content = await this.processInternalReferences(content, blobUrls);
+    content = await this.processInternalReferences(content, blobUrls, projectPaths);
     
     // Inject VFS asset interceptor for transparent HTTP requests
     // Always inject the interceptor, even if no blob URLs yet (for future dynamic loading)
-    const blobUrlMap = blobUrls ? Object.fromEntries(blobUrls) : {};
     const deploymentIdForScript = this.deploymentId || '';
     const vfsScript = `<script>
 // VFS Asset Interceptor - Auto-injected by OSW Studio
 (function() {
-  const vfsBlobUrls = ${JSON.stringify(blobUrlMap)};
   const deploymentId = ${JSON.stringify(deploymentIdForScript)};
+
+  // Edge functions are called by the host on the preview's behalf (lib/preview/function-proxy.ts):
+  // the preview runs on an opaque origin, and the function route answers no other origin.
+  const hostCalls = {};
+  let hostCallSeq = 0;
+  // A host that never answers (it reloaded, or was closed) fails the call rather than leaving it
+  // pending; well past any function's own time limit.
+  const HOST_CALL_TIMEOUT_MS = 120000;
+  window.addEventListener('message', function(e) {
+    if (e.source !== window.parent) return;
+    const d = e.data;
+    if (!d || d.type !== 'preview:function-response' || !hostCalls[d.id]) return;
+    const call = hostCalls[d.id];
+    call.done();
+    if (d.error) call.reject(new TypeError('Failed to fetch: ' + d.error));
+    else call.resolve(new Response(d.body, { status: d.status, statusText: d.statusText, headers: d.headers }));
+  });
+  function hostFetch(apiPath, input, init) {
+    let request;
+    try {
+      request = input instanceof Request ? new Request(input, init) : new Request('http://preview.invalid' + apiPath, init);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const signal = request.signal;
+    const aborted = function() { return new DOMException('The operation was aborted.', 'AbortError'); };
+    if (signal && signal.aborted) return Promise.reject(aborted());
+    const method = request.method.toUpperCase();
+    const read = method === 'GET' || method === 'HEAD' ? Promise.resolve(null) : request.arrayBuffer();
+    return read.then(function(body) {
+      return new Promise(function(resolve, reject) {
+        // Aborted while the body was read: an abort before the listener below is never heard.
+        if (signal && signal.aborted) { reject(aborted()); return; }
+        const id = ++hostCallSeq;
+        const onAbort = function() { done(); reject(aborted()); };
+        const timer = setTimeout(function() { done(); reject(new TypeError('Failed to fetch: no answer')); }, HOST_CALL_TIMEOUT_MS);
+        function done() {
+          delete hostCalls[id];
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+        }
+        if (signal) signal.addEventListener('abort', onAbort);
+        hostCalls[id] = { resolve: resolve, reject: reject, done: done };
+        const headers = [];
+        request.headers.forEach(function(value, name) { headers.push([name, value]); });
+        window.parent.postMessage({ type: 'preview:function-call', id: id, path: apiPath, method: method, headers: headers, body: body }, '*', body ? [body] : []);
+      });
+    });
+  }
 
   // Helper function to resolve VFS paths to blob URLs
   function resolveVfsUrl(url) {
     if (!url || typeof url !== 'string') return url;
-    // Prefer the complete runtime map injected by the preview host. The baked
-    // vfsBlobUrls map only holds files processed before this page, so it can miss
-    // component files fetched at runtime (e.g. fetch('/components/nav.html')).
+    // The map is injected by whoever renders the page, not baked in here: it is the same map for
+    // every page, so a project of several hundred pages carried several hundred copies of it.
+    // Both renderers supply it — the preview host and the thumbnail capture — and each supplies
+    // the complete one, where a baked copy could only hold the files processed before its page.
     try {
       if (window.__oswVfsBlobUrls && window.__oswVfsBlobUrls[url]) {
         return window.__oswVfsBlobUrls[url];
       }
     } catch {}
-    if (vfsBlobUrls[url]) {
-      return vfsBlobUrls[url];
-    }
     return url;
   }
 
@@ -555,10 +629,7 @@ export class VirtualServer {
 
     // First check if this is an edge function call
     if (isEdgeFunctionUrl(url)) {
-      const apiUrl = toEdgeFunctionApiUrl(url);
-      // Use the parent window's origin for the API call
-      const fullApiUrl = window.parent ? window.parent.location.origin + apiUrl : apiUrl;
-      return originalFetch(fullApiUrl, init);
+      return hostFetch(toEdgeFunctionApiUrl(url), input, init);
     }
 
     // Then check for VFS asset resolution
@@ -570,24 +641,99 @@ export class VirtualServer {
     return originalFetch(input, init);
   };
   
-  // Intercept XMLHttpRequest for older code and edge functions
+  // Intercept XMLHttpRequest for older code and edge functions. An edge-function request is made
+  // through the host like fetch, and its outcome is set on this XHR and announced with its events.
   const OriginalXHR = window.XMLHttpRequest;
   window.XMLHttpRequest = function() {
     const xhr = new OriginalXHR();
     const originalOpen = xhr.open;
+    const originalSend = xhr.send;
+    const originalSetRequestHeader = xhr.setRequestHeader;
+    let edge = null;
+    let edgeResponseHeaders = null;
+    // Set while an edge call is in flight; abort() or the timeout clears it, and a late answer is dropped.
+    let edgeCall = null;
+
+    function settle(fields) {
+      Object.keys(fields).forEach(function(key) {
+        Object.defineProperty(xhr, key, { value: fields[key], configurable: true });
+      });
+    }
+    function fire(type) {
+      xhr.dispatchEvent(type === 'readystatechange' ? new Event(type) : new ProgressEvent(type));
+    }
 
     xhr.open = function(method, url, ...args) {
-      let finalUrl = url;
-
-      // Check for edge function first
+      edgeResponseHeaders = null;
+      edgeCall = null;
+      // An earlier edge call's outcome was set on this object; clear it, or it hides the real XHR's.
+      ['readyState', 'status', 'statusText', 'responseText', 'response'].forEach(function(key) { delete xhr[key]; });
       if (isEdgeFunctionUrl(url)) {
-        const apiUrl = toEdgeFunctionApiUrl(url);
-        finalUrl = window.parent ? window.parent.location.origin + apiUrl : apiUrl;
-      } else {
-        finalUrl = resolveVfsUrl(url);
+        edge = { method: method, path: toEdgeFunctionApiUrl(url), headers: [] };
+        return;
       }
-
-      return originalOpen.call(this, method, finalUrl, ...args);
+      edge = null;
+      return originalOpen.call(this, method, resolveVfsUrl(url), ...args);
+    };
+    xhr.setRequestHeader = function(name, value) {
+      if (edge) { edge.headers.push([name, value]); return; }
+      return originalSetRequestHeader.call(this, name, value);
+    };
+    xhr.getResponseHeader = function(name) {
+      return edgeResponseHeaders ? edgeResponseHeaders.get(name) : OriginalXHR.prototype.getResponseHeader.call(this, name);
+    };
+    xhr.getAllResponseHeaders = function() {
+      if (!edgeResponseHeaders) return OriginalXHR.prototype.getAllResponseHeaders.call(this);
+      let all = '';
+      edgeResponseHeaders.forEach(function(value, name) { all += name + ': ' + value + '\\r\\n'; });
+      return all;
+    };
+    function fail(type) {
+      edgeCall = null;
+      settle({ readyState: 4, status: 0, statusText: '', responseText: '', response: null });
+      fire('readystatechange'); fire(type); fire('loadend');
+    }
+    xhr.abort = function() {
+      if (!edge) return OriginalXHR.prototype.abort.call(this);
+      if (edgeCall) { edgeCall.controller.abort(); clearTimeout(edgeCall.timer); fail('abort'); }
+    };
+    xhr.send = function(body) {
+      if (!edge) return originalSend.call(this, body);
+      const call = edge;
+      const controller = new AbortController();
+      const current = { controller: controller, timer: 0 };
+      edgeCall = current;
+      if (xhr.timeout > 0) {
+        current.timer = setTimeout(function() {
+          if (edgeCall !== current) return;
+          controller.abort();
+          fail('timeout');
+        }, xhr.timeout);
+      }
+      const type = xhr.responseType;
+      const method = String(call.method || 'GET').toUpperCase();
+      // A real XHR ignores a body on GET and HEAD; a Request refuses one.
+      const sent = method === 'GET' || method === 'HEAD' ? undefined : body;
+      hostFetch(call.path, call.path, { method: call.method, headers: call.headers, body: sent, signal: controller.signal })
+        .then(function(res) {
+          const read = type === 'arraybuffer' ? res.arrayBuffer() : type === 'blob' ? res.blob() : res.text();
+          return read.then(function(content) {
+            if (edgeCall !== current) return;
+            edgeCall = null;
+            clearTimeout(current.timer);
+            edgeResponseHeaders = res.headers;
+            const isText = type === '' || type === 'text' || type === 'json';
+            let response = content;
+            if (type === 'json') { try { response = JSON.parse(content); } catch (e) { response = null; } }
+            settle({ readyState: 4, status: res.status, statusText: res.statusText, responseText: isText ? content : '', response: response });
+            fire('readystatechange'); fire('load'); fire('loadend');
+          });
+        })
+        .catch(function() {
+          if (edgeCall !== current) return;
+          clearTimeout(current.timer);
+          fail('error');
+        });
     };
 
     return xhr;
@@ -605,7 +751,6 @@ export class VirtualServer {
         e.stopPropagation();
 
         const apiUrl = toEdgeFunctionApiUrl(action);
-        const fullApiUrl = window.parent ? window.parent.location.origin + apiUrl : apiUrl;
         const method = (form.method || 'GET').toUpperCase();
 
         // Collect form data
@@ -617,8 +762,8 @@ export class VirtualServer {
           data[key] = value;
         });
 
-        // Make the fetch request
-        fetch(fullApiUrl, {
+        // Made through the host, like every edge-function call from the preview
+        hostFetch(apiUrl, apiUrl, {
           method: method,
           headers: {
             'Content-Type': 'application/json'
@@ -946,7 +1091,7 @@ export class VirtualServer {
   private async processCSS(file: VirtualFile, blobUrls: Map<string, string>): Promise<ProcessedFile> {
     let content = file.content as string;
 
-    content = await this.processUrlReferences(content, blobUrls);
+    content = await this.processUrlReferences(content, blobUrls, file.path);
 
     return {
       path: file.path,
@@ -972,9 +1117,24 @@ export class VirtualServer {
     return assetExtensions.includes(extension);
   }
 
-  private async processInternalReferences(content: string, blobUrls?: Map<string, string>): Promise<string> {
-    const files = await this.vfs.listDirectory(this.projectId, '/');
-    
+  /**
+   * Rewrite a page's internal asset references to their blob URLs.
+   *
+   * `projectPaths` is every path the project holds, used to tell an asset reference from a link
+   * to something that is not there. It is passed in rather than read here: this runs once per HTML
+   * file, and reading it here meant a full `listDirectory` — which loads every file's *content* —
+   * for each page. On a 621-page project that was the whole project read 621 times, and the
+   * preview timed out before it finished rather than because anything stalled.
+   */
+  private async processInternalReferences(
+    content: string,
+    blobUrls?: Map<string, string>,
+    projectPaths?: ReadonlySet<string>
+  ): Promise<string> {
+    const paths = projectPaths ?? new Set(
+      (await this.vfs.listDirectory(this.projectId, '/')).map((file) => file.path)
+    );
+
     // Use provided blob URLs or fall back to instance blob URLs
     const urlMap = blobUrls || this.blobUrls;
     
@@ -1001,7 +1161,7 @@ export class VirtualServer {
 
         const normalizedPath = this.normalizePath(url);
         
-        const fileExists = files.some(f => f.path === normalizedPath);
+        const fileExists = paths.has(normalizedPath);
         if (fileExists) {
           // Check if we have a blob URL for this file
           const blobUrl = urlMap.get(normalizedPath);
@@ -1018,21 +1178,42 @@ export class VirtualServer {
     return processed;
   }
 
-  private async processUrlReferences(content: string, blobUrls: Map<string, string>): Promise<string> {
+  /**
+   * Points a stylesheet's `url()` references at the files' blob URLs.
+   *
+   * A relative reference resolves against the stylesheet's own folder, as a browser resolves it: a
+   * font's `url("./x.woff2")` in `/assets/fonts/x.css` is `/assets/fonts/x.woff2`. Resolving it from
+   * the root instead found nothing, left the reference relative, and a relative URL inside a blob:
+   * stylesheet leads nowhere, so self-hosted fonts and icon fonts were missing in the preview only.
+   * The root-based lookup stays as a fallback for a reference the correct path doesn't find.
+   */
+  private async processUrlReferences(content: string, blobUrls: Map<string, string>, cssPath = '/'): Promise<string> {
     return content.replace(/url\(['"]?([^'")]+)['"]?\)/g, (match, url) => {
       if (url.startsWith('http') || url.startsWith('data:') || url.startsWith('//') || url.startsWith('blob:')) {
         return match;
       }
 
-      const normalizedPath = this.normalizePath(url);
-      
-      const blobUrl = blobUrls.get(normalizedPath);
+      // `?v=2` and `#iefix` / `#Font` aren't part of the file's path; a fragment is kept on the result.
+      const [, target, , fragment = ''] = url.match(/^([^?#]*)(\?[^#]*)?(#.*)?$/) || [];
+      const blobUrl = blobUrls.get(this.resolveFrom(cssPath, target ?? url)) ?? blobUrls.get(this.normalizePath(url));
       if (blobUrl) {
-        return `url('${blobUrl}')`;
+        return `url('${blobUrl}${fragment}')`;
       }
 
       return match;
     });
+  }
+
+  /** `ref` as a browser resolves it from a file at `fromPath`: relative to its folder, `.` and `..` applied. */
+  private resolveFrom(fromPath: string, ref: string): string {
+    const base = ref.startsWith('/') ? [] : fromPath.split('/').slice(0, -1);
+    const parts = [...base, ...ref.split('/')];
+    const out: string[] = [];
+    for (const part of parts) {
+      if (part === '' || part === '.') continue;
+      if (part === '..') out.pop(); else out.push(part);
+    }
+    return '/' + out.join('/');
   }
 
   private normalizePath(path: string): string {

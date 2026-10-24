@@ -13,6 +13,7 @@
 import type { ToolExecutor, ToolCall, ToolResult, ToolExecContext, ToolDef, ProgressReporter } from './core/types';
 import { toolRegistry, ToolExecutionContext } from './tool-registry';
 import { Agent } from './agent';
+import { generalCommandNames, setupOnlyCommandNames } from '@/lib/vfs/shell-commands';
 import type { ApprovalRequest, ApprovalOutcome, PermissionMode, GateDecision } from './permissions';
 
 const HARMONY_TOKEN_STRIP_RE = /<\|[^|]*\|>/g;
@@ -35,6 +36,12 @@ export interface OswsToolExecutorConfig {
    *  Owned by the orchestrator (persists across messages) and shared with child
    *  executors, so a baseline recorded in one task survives into the next. */
   readVersions?: Map<string, number>;
+  /** Delegate a build to the browser (server-side generation only). */
+  onBuildRequested?: () => Promise<{ success: boolean; errors?: string[] }>;
+  /** Delegate a web search to the browser (server-side generation only). */
+  onSearchRequested?: (args: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  /** Server-side generation: pause (awaiting_user) on gated commands instead of prompting. */
+  pauseForApproval?: boolean;
 }
 
 export class OswsToolExecutor implements ToolExecutor {
@@ -45,11 +52,20 @@ export class OswsToolExecutor implements ToolExecutor {
   getDefinitions(agentType: string): ToolDef[] {
     const agent = this.config.getAgent();
     const defs = toolRegistry.getDefinitions(agent.tools, agentType);
-    return defs.map(d => ({
-      name: d.name,
-      description: d.description,
-      parameters: d.parameters as Record<string, unknown>,
-    }));
+    const isServerSide = !!this.config.onBuildRequested || typeof window === 'undefined';
+    return defs.map(d => {
+      let description = d.description;
+      if (isServerSide && d.name === 'bash') {
+        description = description
+          .replace(/, python, python3, lua/, '')
+          .replace(/Run scripts: python[^\n]*\n/g, '');
+      }
+      return {
+        name: d.name,
+        description,
+        parameters: d.parameters as Record<string, unknown>,
+      };
+    });
   }
 
   async execute(toolCall: ToolCall, context: ToolExecContext): Promise<ToolResult> {
@@ -97,7 +113,9 @@ export class OswsToolExecutor implements ToolExecutor {
       isReadOnly: context.isReadOnly || this.config.chatMode,
       writeScope: agent.writeScope,
       onProgress: (event, data) => {
-        if (event === 'ask') awaitingUser = true;
+        // `approval_required` (server-side gated command) pauses the run the same way `ask`
+        // does — the client then shows a persisted Allow/Deny prompt and restarts the task.
+        if (event === 'ask' || event === 'approval_required') awaitingUser = true;
         if (event === 'project_ready') setupComplete = true;
         this.config.progress.onEvent(event, data);
       },
@@ -106,6 +124,9 @@ export class OswsToolExecutor implements ToolExecutor {
       permissionMode: this.config.permissionMode,
       permissionOverrides: this.config.permissionOverrides,
       readVersions: this.config.readVersions,
+      onBuildRequested: this.config.onBuildRequested,
+      onSearchRequested: this.config.onSearchRequested,
+      pauseForApproval: this.config.pauseForApproval,
     };
 
     try {
@@ -125,7 +146,7 @@ export class OswsToolExecutor implements ToolExecutor {
       ]);
 
       const isError = resultContent.startsWith('Error:');
-      const signals = this.extractSignals(toolCall, resultContent, setupComplete, awaitingUser);
+      const signals = this.extractSignals(toolCall, resultContent, setupComplete, awaitingUser, isError);
 
       const result: ToolResult = {
         tool_call_id: toolCall.id,
@@ -175,12 +196,18 @@ export class OswsToolExecutor implements ToolExecutor {
     toolCall: ToolCall,
     output: string,
     setupComplete: boolean,
-    awaitingUser: boolean
+    awaitingUser: boolean,
+    isError = false,
   ): Record<string, unknown> {
     const signals: Record<string, unknown> = {};
 
     if (setupComplete) signals.setupComplete = true;
     if (awaitingUser) signals.awaitingUser = true;
+
+    // A failed command completes nothing. Models chain `edit && build && status --complete`;
+    // when the edit fails the chain stops there and `status` never runs, but the flag is
+    // still in the command text, and honouring it ended the task on an unapplied edit.
+    if (isError) return signals;
 
     // Parse the command from tool call arguments
     let cmd = '';
@@ -281,14 +308,8 @@ export class OswsToolExecutor implements ToolExecutor {
    * Guides the model to use the correct tool invocation pattern.
    */
   private buildToolAccessError(toolId: string, agentType: string): string {
-    const knownBashCommands = new Set([
-      'ls', 'tree', 'cat', 'head', 'tail', 'rg', 'grep', 'find',
-      'mkdir', 'touch', 'rm', 'mv', 'cp', 'echo', 'sed', 'ss', 'wc',
-      'sort', 'uniq', 'tr', 'curl', 'sqlite3', 'python', 'python3',
-      'lua', 'preview', 'build', 'status', 'agent', 'delegate', 'runtime',
-      'ask', 'generate-image',
-    ]);
-    const setupOnlyCommands = new Set(['brief', 'spec', 'propose-create']);
+    const knownBashCommands = generalCommandNames();
+    const setupOnlyCommands = setupOnlyCommandNames();
     const isSetupCommand = setupOnlyCommands.has(toolId);
     const isBashCommand = knownBashCommands.has(toolId) || (isSetupCommand && agentType === 'setup');
 
@@ -300,9 +321,12 @@ export class OswsToolExecutor implements ToolExecutor {
       return `Error: "${toolId}" is not a tool — it is a bash command. Use the bash tool to run it:\n\n  bash({ command: "${toolId} ..." })`;
     }
 
+    const isServerSide = !!this.config.onBuildRequested || typeof window === 'undefined';
     const commandList = agentType === 'setup'
       ? 'brief, spec, ask, propose-create'
-      : 'ls, tree, cat, head, tail, rg, grep, find, mkdir, touch, rm, mv, cp, echo, sed, ss, wc, sort, uniq, tr, curl, sqlite3, python, python3, lua, preview, build, status';
+      : isServerSide
+        ? 'ls, tree, cat, head, tail, rg, grep, find, mkdir, touch, rm, mv, cp, echo, sed, ss, wc, sort, uniq, tr, curl, sqlite3, preview, build, status'
+        : 'ls, tree, cat, head, tail, rg, grep, find, mkdir, touch, rm, mv, cp, echo, sed, ss, wc, sort, uniq, tr, curl, sqlite3, python, python3, lua, preview, build, status';
 
     return `Error: Unknown tool "${toolId}". Available tools: bash.\n\nThe bash tool supports these commands: ${commandList}`;
   }

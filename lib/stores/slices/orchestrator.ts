@@ -5,22 +5,71 @@ import type { PendingImage, PendingAudio, PendingFile } from '@/lib/llm/multi-ag
 import { configManager } from '@/lib/config/storage';
 import { getProvider } from '@/lib/llm/providers/registry';
 import { toast } from 'sonner';
-import { track } from '@/lib/telemetry';
+import { track, isTelemetryActive } from '@/lib/telemetry';
 import { vfs } from '@/lib/vfs';
-import type { ProjectRuntime } from '@/lib/vfs/types';
+import type { Project, ProjectRuntime } from '@/lib/vfs/types';
 import type { WorkspaceMode } from './project';
+import { normalizeProjectSettings } from '@/lib/vfs/project-settings';
+import { markMcpActivity, clearMcpActivity } from '@/lib/api/mcp-activity';
 import { debugEventsState } from '@/lib/llm/debug-events-state';
 import { drainRuntimeErrors } from '@/lib/preview/runtime-errors';
 import { logger } from '@/lib/utils';
 import { SSEClient } from '@/lib/server-generate/sse-client';
 import { handleFilesChanged, cancelPendingFileSync } from '@/lib/server-generate/file-sync-handler';
 import { handleBuildRequested } from '@/lib/server-generate/build-delegation-handler';
+import { handleSearchRequested } from '@/lib/server-generate/search-delegation-handler';
+import { handleImageRequested } from '@/lib/server-generate/image-delegation-handler';
+import { imageModelFor } from '@/lib/llm/image-gen';
 import { playTaskCompleteSound, playTaskCompleteSoundSubtle } from '@/lib/utils/task-complete-sound';
 import { checkpointManager } from '@/lib/vfs/checkpoint';
 import { saveManager } from '@/lib/vfs/save-manager';
+import { localHasUnackedEdits, markSyncNeedsRetry } from '@/lib/vfs/auto-sync';
+import { notifyServerProjectsChanged, notifyServerDeploymentsChanged } from '@/lib/vfs/sync-events';
 import { getProjectAssignment } from '@/lib/llm/models/project-assignment';
+import { isStopOutcome, outcomeForStop, recordModelOutcome } from '@/lib/llm/suggestions/observed';
+import { FREE_MODELS_FALLBACK, isFreeModels } from '@/lib/llm/suggestions/free-models';
+import type { ProviderId } from '@/lib/llm/providers/types';
 import type { InterviewTemplate } from '@/lib/interview/types';
 import type { ApprovalRequest, ApprovalOutcome } from '@/lib/llm/permissions';
+import { translator } from '@/lib/i18n/runtime';
+import type { AgentMessage } from '@/lib/llm/multi-agent-orchestrator';
+import { CONTINUE_AFTER_STOP_PROMPT } from '@/lib/llm/continue-prompt';
+
+/**
+ * The free models a server run on "Free models" should use, best first, minus those cooling down.
+ * The ranking needs this browser's records, which the server does not have. Empty when it cannot be
+ * worked out, which leaves the run on OpenRouter's free router.
+ */
+async function freeModelCandidates(provider: ProviderId): Promise<string[]> {
+  try {
+    const { rankProviderModels } = await import('@/lib/llm/suggestions/suggest');
+    const ranked = await rankProviderModels(provider, { freeOnly: true });
+    return ranked.filter((r) => !r.coolingDown).map((r) => r.model.id).slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The model's conversation as a thread's events record it: the last `conversation_replaced`
+ * (compaction, or unanswered messages dropped), then the messages after it.
+ */
+function conversationFromEvents(events: DebugEvent[]): AgentMessage[] {
+  let base: AgentMessage[] = [];
+  let replacedIdx = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].event === 'conversation_replaced') {
+      base = (events[i].data?.messages as AgentMessage[]) ?? [];
+      replacedIdx = i;
+      break;
+    }
+  }
+  const after = events
+    .slice(replacedIdx + 1)
+    .filter((event) => event.event === 'conversation_message')
+    .map((event) => event.data.message as AgentMessage);
+  return [...base, ...after];
+}
 
 const MAX_DEBUG_EVENTS = 2000;
 let debugIdCounter = 0;
@@ -46,7 +95,50 @@ function isServerMode(): boolean {
   return process.env.NEXT_PUBLIC_SERVER_MODE === 'true';
 }
 
-async function pullAndCheckpointServerFiles(
+/**
+ * One read-modify-write of a project record at a time. Cost writes and a pull's write-back both
+ * replace the whole record, so either one landing between the other's read and write undid it.
+ */
+const projectWrites = new Map<string, Promise<void>>();
+
+function queueProjectWrite<T>(projectId: string, write: () => Promise<T>): Promise<T> {
+  const run = (projectWrites.get(projectId) ?? Promise.resolve()).then(write);
+  const settled = run.then(() => {}, () => {});
+  projectWrites.set(projectId, settled);
+  void settled.then(() => { if (projectWrites.get(projectId) === settled) projectWrites.delete(projectId); });
+  return run;
+}
+
+/**
+ * Count a server run's spend in this browser's record of the project, which is what the header and
+ * the cost settings read. The server records cost in its own copy of the project (which may not
+ * exist there), so without this a server run never moved the header. Only the orchestrator's usage
+ * events carry `taskCost`; the provider's own per-call event does not, and would count twice.
+ */
+function recordServerUsage(
+  projectId: string,
+  data: Record<string, unknown>,
+  get: () => CombinedState,
+  set: (partial: Partial<CombinedState>) => void,
+) {
+  const taskId = (data.sourceTaskId as string | undefined) ?? get().generationTasks.get(projectId)?.serverTaskId;
+  if (typeof data.taskCost !== 'number' || !taskId) return;
+  const usage = (data.usage ?? {}) as { provider?: string; promptTokens?: number; completionTokens?: number };
+  const taskCost = data.taskCost;
+  const taskTokens = typeof data.taskTokens === 'number' ? data.taskTokens : undefined;
+  queueProjectWrite(projectId, async () => {
+    const total = await vfs.recordServerTaskCost(projectId, {
+      taskId,
+      taskCost,
+      taskTokens,
+      provider: usage.provider || 'unknown',
+      tokenUsage: { input: usage.promptTokens ?? 0, output: usage.completionTokens ?? 0 },
+    });
+    if (get().projectId === projectId) set({ projectCost: total });
+  }).catch(err => logger.warn('[ServerGen] Failed to record cost:', err));
+}
+
+export async function pullAndCheckpointServerFiles(
   projectId: string,
   get: () => CombinedState,
 ) {
@@ -55,28 +147,85 @@ async function pullAndCheckpointServerFiles(
   const pullResult = await syncMgr.pullProjectWithFiles(projectId);
   if (!pullResult.success || !pullResult.project || !pullResult.files) return;
 
-  await vfs.updateProject(pullResult.project);
+  // Merge the server's fields into the local record instead of writing the JSON response straight
+  // back: that response carries ISO strings, and a string lastSyncedAt makes every later status
+  // comparison read 'synced' regardless of how far the copies have drifted.
+  const serverProject = pullResult.project;
+  const serverFiles = pullResult.files;
+  const serverUpdatedAt = serverProject.updatedAt ? new Date(serverProject.updatedAt) : new Date();
+  let target: Project;
+  try {
+    target = await vfs.getProject(projectId);
+  } catch {
+    target = {
+      ...serverProject,
+      createdAt: serverProject.createdAt ? new Date(serverProject.createdAt) : serverUpdatedAt,
+    };
+  }
   const existingFiles = await vfs.getAllFilesAndDirectories(projectId);
   const existingFilePaths = new Set(
     existingFiles
       .filter((f): f is import('@/lib/vfs/types').VirtualFile => !('type' in f && f.type === 'directory'))
       .map(f => f.path)
   );
-  for (const file of pullResult.files) {
-    if (existingFilePaths.has(file.path)) {
-      await vfs.updateFile(projectId, file.path, file.content, { silent: true });
-    } else {
-      await vfs.createFile(projectId, file.path, file.content, { silent: true });
+  // A record with no files that has never been saved holds nothing to protect, which is what a
+  // project the connector has just created looks like: `createProject` seeds a root node and no
+  // files, and leaves `lastSyncedAt` unset — which `localHasUnackedEdits` reads as local edits, so
+  // such a project was reported as edited on another device and left at `syncStatus: 'error'`.
+  // Asked of the record rather than of whoever created it, because every tab receives the event and
+  // only one of them wins the race to seed it.
+  const nothingToProtect = existingFilePaths.size === 0 && !target.lastSavedAt;
+  const unacked = nothingToProtect ? false : localHasUnackedEdits(target);
+  await saveManager.runWithSuppressedDirty(projectId, async () => {
+    for (const file of serverFiles) {
+      if (existingFilePaths.has(file.path)) {
+        if (!unacked) {
+          await vfs.updateFile(projectId, file.path, file.content, { silent: true });
+        }
+      } else {
+        await vfs.createFile(projectId, file.path, file.content, { silent: true });
+      }
     }
+    if (!unacked) {
+      const serverPaths = new Set(serverFiles.map(f => f.path));
+      for (const p of existingFilePaths) {
+        if (!serverPaths.has(p)) {
+          try { await vfs.deleteFile(projectId, p, { silent: true }); } catch {}
+        }
+      }
+    }
+  });
+  if (unacked) {
+    await markSyncNeedsRetry(projectId, target.name || serverProject.name, { reason: 'conflict' });
+    return;
   }
-  const serverPaths = new Set(pullResult.files.map(f => f.path));
-  for (const p of existingFilePaths) {
-    if (!serverPaths.has(p)) {
-      try { await vfs.deleteFile(projectId, p, { silent: true }); } catch {}
+  // Merged into a fresh read, in the project's write queue: the file pull above can take a while,
+  // and a cost write in that window would otherwise be overwritten by the record read earlier.
+  await queueProjectWrite(projectId, async () => {
+    let record = target;
+    try { record = await vfs.getProject(projectId); } catch { /* first pull: nothing stored yet */ }
+    record.name = serverProject.name;
+    record.description = serverProject.description;
+    if (serverProject.settings) record.settings = normalizeProjectSettings(serverProject.settings);
+    record.updatedAt = serverUpdatedAt;
+    record.serverUpdatedAt = serverUpdatedAt;
+    record.lastSyncedAt = new Date();
+    record.syncStatus = 'synced';
+    if (typeof serverProject.revision === 'number') {
+      record.revision = serverProject.revision;
     }
+    await vfs.updateProject(record, { preserveUpdatedAt: true });
+  });
+  // Files are one store; edge/server functions, schedules and secrets are another. An MCP
+  // backend_upsert writes the latter, and without this pull a later UI publish would push the
+  // tab's stale IndexedDB copy and wipe the connector's work.
+  try {
+    await syncMgr.pullBackendFeatures?.(projectId);
+  } catch (err) {
+    logger.warn('[ServerGen] Backend features pull failed:', err);
   }
   try {
-    const cp = await checkpointManager.createCheckpoint(projectId, 'After server generation', { kind: 'auto' });
+    const cp = await checkpointManager.createCheckpoint(projectId, 'After server generation', { kind: 'auto', label: { key: 'afterServerGeneration' } });
     get().addDebugEvent('checkpoint_created', {
       checkpointId: cp.id, description: cp.description, timestamp: cp.timestamp,
     }, projectId);
@@ -145,6 +294,12 @@ export interface OrchestratorSlice {
   sseClient: SSEClient | null;
 
   generating: boolean;
+  /**
+   * The last task the user stopped by hand, for the chat panel's "why did you stop?" ask. Cleared
+   * when answered, dismissed, or a new task starts; never set for a failure or a completion.
+   */
+  userStop: { projectId: string; taskId: string; at: number } | null;
+  clearUserStop: () => void;
 
   isProjectGenerating: (projectId: string) => boolean;
   isAnyGenerating: () => boolean;
@@ -155,12 +310,22 @@ export interface OrchestratorSlice {
   getGenerationEvents: (projectId?: string) => DebugEvent[];
 
   // Generation lifecycle
-  startGeneration: (message: string, images?: PendingImage[], options?: StartGenerationOptions) => Promise<void>;
+  /**
+   * Start a run for a project.
+   *
+   * Resolves `false` when nothing was started — the project already had a task, no model or key is
+   * configured, the prompt was empty, the tour holds the input. Callers need that: the post-send
+   * cleanup (spending the selection's inclusion, dropping attachments and placed blocks) must not
+   * run for a request that was never sent.
+   *
+   * In browser mode it resolves when the run *finishes*, which is what makes that cleanup
+   * post-generation. In server mode it resolves once the task is accepted.
+   */
+  startGeneration: (message: string, images?: PendingImage[], options?: StartGenerationOptions) => Promise<boolean>;
   stopGeneration: (projectId?: string) => void | Promise<void>;
   connectSSE: () => void;
   disconnectSSE: () => void;
-  startServerGeneration: (projectId: string, prompt: string, chatMode: boolean, images?: PendingImage[], options?: StartGenerationOptions) => Promise<void>;
-  continueGeneration: () => void;
+  startServerGeneration: (projectId: string, prompt: string, chatMode: boolean, images?: PendingImage[], options?: StartGenerationOptions) => Promise<boolean>;
   resetOrchestrator: () => void;
 
   // Settings
@@ -183,6 +348,13 @@ export interface OrchestratorSlice {
   clearPendingApprovals: () => void;
 }
 
+/**
+ * The notice when a start is refused because the project already has a task, as a key. Exported
+ * because the UI paths that turn a gesture down for the same reason (a restore, a retry, starting
+ * an interview) have to say the same thing.
+ */
+export const PROJECT_BUSY_NOTICE = 'orchestrator.projectBusy' as const;
+
 type CombinedState = OrchestratorSlice & {
   projectId: string;
   projectName: string;
@@ -199,6 +371,8 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
   projectCost: 0,
   sseClient: null,
   generating: false,
+  userStop: null,
+  clearUserStop: () => set({ userStop: null }),
   pendingApproval: null,
 
   _provideApprovalCallback: (projectId: string) => (req: ApprovalRequest) =>
@@ -415,28 +589,34 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
   },
 
   startGeneration: async (message: string, images?: PendingImage[], options?: StartGenerationOptions) => {
-    if (options?.isTourLockingInput) return;
+    if (options?.isTourLockingInput) return false;
 
     const projectId = options?.projectId || '';
+
+    // One task per project. Tasks are stored by project id, so a second start would take the slot
+    // and leave the first running where Stop can no longer reach it; on the server that orphan then
+    // finishes and lands changes the client sees as another device's. The guard has to sit ahead of
+    // both paths.
+    if (get().isProjectGenerating(projectId)) {
+      toast.info(translator()(PROJECT_BUSY_NOTICE));
+      return false;
+    }
 
     if (isServerMode()) {
       return get().startServerGeneration(projectId, message.trim(), !!options?.chatMode, images, options);
     }
-
-    // Guard on per-project generation, not global
-    if (get().isProjectGenerating(projectId)) return;
 
     drainRuntimeErrors();
 
     const trimmedPrompt = message.trim();
     const hasAttachments = !!(images?.length || options?.audio?.length || options?.files?.length);
     if (!trimmedPrompt && !hasAttachments) {
-      toast.error('Please enter a prompt');
-      return;
+      toast.error(translator()('orchestrator.noPrompt'));
+      return false;
     }
 
     const chatMode = options?.chatMode ?? false;
-    const projectName = get().projectName || 'Untitled';
+    const projectName = get().projectName || '';
 
     // Create the GenerationTask entry synchronously so `generating=true` is
     // visible before any async work. Model is filled in after assignment resolves.
@@ -448,7 +628,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       startedAt: Date.now(),
       result: null,
       paused: false,
-      pausedMessage: null,
       orchestratorInstance: null,
       persistedInstance: get().generationTasks.get(projectId)?.persistedInstance ?? null,
     };
@@ -478,20 +657,25 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       cancelTasks.delete(projectId);
       set({ generationTasks: cancelTasks, ...deriveScalarFields(cancelTasks, get().projectId) });
       logger.error('[Orchestrator] Failed to resolve project model assignment:', err);
-      toast.error('Could not resolve this project\'s model configuration. Check your provider settings.');
-      return;
+      toast.error(translator()('orchestrator.assignmentFailed'));
+      return false;
     }
+    if (get().userStop) set({ userStop: null });
     const currentProvider = assignment.agent.provider;
     const providerConfig = getProvider(currentProvider);
     const apiKey = configManager.getProviderApiKey(currentProvider);
 
-    if (providerConfig.apiKeyRequired && !apiKey && !providerConfig.usesOAuth) {
+    if (providerConfig.apiKeyRequired && !apiKey) {
       // Clean up the task we pre-created
       const cancelTasks = new Map(get().generationTasks);
       cancelTasks.delete(projectId);
       set({ generationTasks: cancelTasks, ...deriveScalarFields(cancelTasks, get().projectId) });
-      toast.error(`Please set your ${providerConfig.name} API key in settings`);
-      return;
+      // OAuth providers stop here too rather than sending an empty bearer, and an expired sign-in
+      // lands here as well since getProviderApiKey drops it.
+      toast.error(providerConfig.usesOAuth
+        ? translator()('orchestrator.signInToRun', { provider: providerConfig.name })
+        : translator()('orchestrator.setApiKey', { provider: providerConfig.name }));
+      return false;
     }
 
     if (providerConfig.isLocal) {
@@ -499,8 +683,8 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         const cancelTasks = new Map(get().generationTasks);
         cancelTasks.delete(projectId);
         set({ generationTasks: cancelTasks, ...deriveScalarFields(cancelTasks, get().projectId) });
-        toast.error(`No model selected for ${providerConfig.name}. Please select a model in settings.`);
-        return;
+        toast.error(translator()('orchestrator.noModelForProvider', { provider: providerConfig.name }));
+        return false;
       }
     }
 
@@ -510,8 +694,8 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       const cancelTasks = new Map(get().generationTasks);
       cancelTasks.delete(projectId);
       set({ generationTasks: cancelTasks, ...deriveScalarFields(cancelTasks, get().projectId) });
-      toast.error(`No model selected. Please select a model in settings.`);
-      return;
+      toast.error(translator()('orchestrator.noModel'));
+      return false;
     }
 
     // Backfill model into the task now that we have it
@@ -550,22 +734,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       if (event === 'runtimeChanged' && data?.runtime && isViewingThis) {
         get().updateProjectSettings({ runtime: data.runtime });
       }
-      if (event === 'error_paused') {
-        const tasks = new Map(get().generationTasks);
-        const t = tasks.get(projectId);
-        if (t) {
-          tasks.set(projectId, { ...t, paused: true, pausedMessage: data?.message || 'API error' });
-          set({ generationTasks: tasks });
-        }
-      }
-      if (event === 'iteration' || event === 'tool_status') {
-        const t = get().generationTasks.get(projectId);
-        if (t?.paused) {
-          const tasks = new Map(get().generationTasks);
-          tasks.set(projectId, { ...t, paused: false, pausedMessage: null });
-          set({ generationTasks: tasks });
-        }
-      }
     };
 
     try {
@@ -586,25 +754,8 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         );
 
         // Only bootstrap conversation if viewing this project.
-        // Compaction rewrites the conversation via a conversation_replaced
-        // event — rebuild from the last one so the compacted context (with its
-        // summary) is restored instead of the full pre-compaction history.
         if (get().projectId === projectId) {
-          const events = get().debugEvents;
-          let baseMessages: unknown[] = [];
-          let replacedIdx = -1;
-          for (let i = events.length - 1; i >= 0; i--) {
-            if (events[i].event === 'conversation_replaced') {
-              baseMessages = (events[i].data?.messages as unknown[]) ?? [];
-              replacedIdx = i;
-              break;
-            }
-          }
-          const subsequentMessages = events
-            .slice(replacedIdx + 1)
-            .filter(event => event.event === 'conversation_message')
-            .map(event => event.data.message);
-          const conversationMessages = [...baseMessages, ...subsequentMessages];
+          const conversationMessages = conversationFromEvents(get().debugEvents);
 
           if (conversationMessages.length > 0) {
             orchestrator.importConversation(conversationMessages);
@@ -661,12 +812,19 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         }
         set({ generationTasks: successTasks, ...deriveScalarFields(successTasks, get().projectId) });
         if (isForeground && !awaitingUser) playTaskCompleteSound();
-        if (!awaitingUser) toast.success('Task completed');
+        if (!awaitingUser) toast.success(translator()('orchestrator.taskCompleted'));
       } else {
-        // User-initiated stops are not failures: stopGeneration already
-        // tracked task_fail (reason: stopped) and the user expects no error.
-        const wasStopped = result.exitReason === 'stopped' || result.exitReason === 'error_stop';
-        if (!wasStopped) {
+        // A user's Stop already tracked task_fail (reason: stopped) in stopGeneration, which marks
+        // the task failed at once; a Stop pressed while a provider error was being handled ends as
+        // error_stop, so the task's mark is what tells them apart. A provider error stop is a
+        // failure for telemetry, but the stopped card in the thread already says so: no toast.
+        // Once stopped, a new run can start before this one returns; the entry is then the new
+        // run's, and this one was stopped.
+        const entry = get().generationTasks.get(projectId);
+        const ownEntry = entry?.startedAt === newTask.startedAt;
+        const userStopped = result.exitReason === 'stopped' || !ownEntry || entry?.result === 'failed';
+        const wasStopped = userStopped || result.exitReason === 'error_stop';
+        if (!userStopped) {
           track('task_fail', {
             provider: currentProvider, model: modelToUse, reason: 'api_error',
             duration_ms: Date.now() - taskStartTime, task_id: taskId,
@@ -675,24 +833,28 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           });
         }
 
-        const failForeground = isTabVisible() && get().projectId === projectId;
-        const failTasks = new Map(get().generationTasks);
-        if (failForeground) {
-          failTasks.delete(projectId);
-        } else {
-          const failTask = failTasks.get(projectId);
-          if (failTask) {
-            failTasks.set(projectId, { ...failTask, result: 'failed' });
+        if (ownEntry) {
+          const failForeground = isTabVisible() && get().projectId === projectId;
+          const failTasks = new Map(get().generationTasks);
+          if (failForeground) {
+            failTasks.delete(projectId);
+          } else {
+            const failTask = failTasks.get(projectId);
+            if (failTask) {
+              failTasks.set(projectId, { ...failTask, result: 'failed' });
+            }
           }
+          set({ generationTasks: failTasks, ...deriveScalarFields(failTasks, get().projectId) });
         }
-        set({ generationTasks: failTasks, ...deriveScalarFields(failTasks, get().projectId) });
         if (!wasStopped) {
-          toast.error(result.summary || 'Generation failed', { duration: 5000, position: 'bottom-center' });
+          toast.error(result.summary || translator()('orchestrator.generationFailed'), { duration: 5000, position: 'bottom-center' });
         }
       }
     } catch (error) {
       logger.error('Generation error:', error);
-      const errorMessage = error instanceof Error ? error.message : 'Failed to generate';
+      // The thrown message when there is one; stored as-is, so a missing one stays missing rather
+      // than freezing a fallback sentence in today's language.
+      const errorMessage = error instanceof Error ? error.message : undefined;
       track('task_fail', {
         provider: currentProvider, model: modelToUse, reason: 'api_error',
         duration_ms: Date.now() - taskStartTime, task_id: taskId,
@@ -709,8 +871,8 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         }
       }
       set({ generationTasks: errorTasks, ...deriveScalarFields(errorTasks, get().projectId) });
-      get().addDebugEvent('error', { message: errorMessage }, projectId);
-      toast.error(errorMessage, { duration: 5000, position: 'bottom-center' });
+      get().addDebugEvent('error', errorMessage ? { message: errorMessage } : {}, projectId);
+      toast.error(errorMessage ?? translator()('orchestrator.generationFailed'), { duration: 5000, position: 'bottom-center' });
     } finally {
       // Clear orchestratorInstance but keep persistedInstance
       const finalTasks = new Map(get().generationTasks);
@@ -733,6 +895,10 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         globalThis.dispatchEvent(new CustomEvent('generationStateChanged', { detail: { generating: false, projectId } }));
       }
     }
+
+    // Reached only by a run that started. Whether it then succeeded, failed or was stopped is the
+    // task's `result`, which the caller reads separately; this says the request was accepted.
+    return true;
   },
 
   stopGeneration: async (projectId?: string) => {
@@ -742,14 +908,32 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
     // Release any waiting approval promises so gated sub-agents don't hang.
     get().clearPendingApprovals();
 
+    // Recorded before either branch: the server path returns early, and the ask is about the
+    // person's decision, not about which side of the wire ended the run. Never while telemetry
+    // is off: the only reason to ask is to send the answer, and being asked anyway would read as
+    // the opt-out not having taken.
+    if (task && task.result === null && isTelemetryActive()) {
+      set({ userStop: { projectId: targetId, taskId: targetId, at: Date.now() } });
+      track('stop_reason_shown', { task_id: targetId });
+    }
+
     if (task?.serverTaskId) {
-      // Soft stop: abort the current inference but let the server emit task_complete
-      await fetch('/api/server-generate/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ taskId: task.serverTaskId }),
-      });
-      return;
+      // Soft stop: abort the current inference and let the server emit task_complete. When the
+      // server says there is no live loop to stop, no such event is coming, and waiting for it
+      // would leave the task marked as running for good; that case is closed locally below.
+      let serverWillComplete = false;
+      try {
+        const response = await fetch('/api/server-generate/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskId: task.serverTaskId }),
+        });
+        const body = response.ok ? await response.json().catch(() => ({})) : {};
+        serverWillComplete = response.ok && body.hadOrchestrator === true;
+      } catch {
+        serverWillComplete = false;
+      }
+      if (serverWillComplete) return;
     }
 
     if (task?.orchestratorInstance) {
@@ -773,14 +957,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
     // Dispatch event
     if (typeof globalThis.dispatchEvent === 'function') {
       globalThis.dispatchEvent(new CustomEvent('generationStateChanged', { detail: { generating: false, projectId: targetId } }));
-    }
-  },
-
-  continueGeneration: () => {
-    const task = get().generationTasks.get(get().projectId);
-    if (task?.orchestratorInstance) {
-      task.orchestratorInstance.continue();
-      toast.info('Resuming task...');
     }
   },
 
@@ -851,11 +1027,15 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
   clearChat: async (projectId: string) => {
     const newTasks = new Map(get().generationTasks);
     const task = newTasks.get(projectId);
-    if (task) {
-      newTasks.set(projectId, { ...task, persistedInstance: null });
-      set({ debugEvents: [], generationTasks: newTasks });
+    if (task) newTasks.set(projectId, { ...task, persistedInstance: null });
+    // `debugEvents` is the viewed project's conversation. Clearing it for any other project would
+    // wipe the chat in front of the person to start a run somewhere else, so a background project
+    // clears its own buffer instead.
+    if (get().projectId === projectId) {
+      set(task ? { debugEvents: [], generationTasks: newTasks } : { debugEvents: [] });
     } else {
-      set({ debugEvents: [] });
+      backgroundEventsMap.set(projectId, []);
+      if (task) set({ generationTasks: newTasks });
     }
     try {
       await debugEventsState.clearEvents(projectId);
@@ -881,6 +1061,102 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
   connectSSE: () => {
     if (get().sseClient) return;
 
+    /** Bring a project an MCP client created or edited into this tab's copy. */
+    const handleMcpProjectChanged = async (data: { projectId: string; projectName: string; created: boolean; clientLabel?: string }) => {
+      markMcpActivity({
+        kind: 'edit',
+        projectId: data.projectId,
+        projectName: data.projectName,
+        clientLabel: data.clientLabel || '',
+      });
+      try {
+        // pullAndCheckpointServerFiles merges and checkpoints but does not create; a project made
+        // through the connector has no local record yet, so seed one with the server's id first.
+        try {
+          await vfs.getProject(data.projectId);
+        } catch {
+          try {
+            await vfs.createProject(data.projectName, '', data.projectId);
+          } catch {
+            // Every tab on this account gets this event, and the projects store is shared between
+            // them, so each one finds the project missing and tries to seed it. `createProject`
+            // uses `add`, which rejects a duplicate key, and the tab that lost the race threw out
+            // of the whole handler: no pull, no refresh, and a gallery that only caught up on the
+            // next page load. Losing the race is the normal outcome for one of them, not a fault.
+          }
+        }
+        await pullAndCheckpointServerFiles(data.projectId, get);
+        if (get().projectId === data.projectId) {
+          get().markDirty();
+        }
+        get().bumpRefreshTrigger();
+      } catch (error) {
+        logger.warn('[MCP] Could not pull a project an MCP client changed:', error);
+      } finally {
+        // `refreshTrigger` only reaches the open editor. The gallery and the deployments view
+        // re-read on `serverProjectsChanged`, which the Server Sync dialog and the background
+        // reconcile already fire; without it here, a project made through the connector showed up
+        // only after a page reload.
+        //
+        // In `finally` because a partial pull still changes what is on disk, and the listeners
+        // answer with a plain re-read. Leaving it on the success path meant one failure put the
+        // gallery out of date until someone reloaded the page.
+        notifyServerProjectsChanged();
+      }
+    };
+
+    /** Start a task an MCP client asked for, and post the outcome back to the server. */
+    const handleMcpRunRequested = async (data: { requestId: string; projectId: string; prompt: string; chatMode: boolean; clientLabel?: string }) => {
+      // Every tab this account has open receives the request. Only the one that takes it runs the
+      // task; without this each tab started its own on the same project.
+      try {
+        const claim = await fetch('/api/mcp/agent-claim', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestId: data.requestId }),
+        });
+        if (!claim.ok || !(await claim.json()).granted) return;
+      } catch {
+        return;
+      }
+
+      let body: { requestId: string; ok: boolean; taskId?: string; error?: string };
+      try {
+        // Only projects registered here are written to IndexedDB; the rest live in an in-memory
+        // buffer that a reload discards. A tab can be asked to run a project it has never opened,
+        // and without this the whole conversation was lost the moment the page reloaded.
+        get().initPersistence(data.projectId);
+        // The name is for the banner only, so a project this tab has no local copy of still runs.
+        let projectName = 'a project';
+        try { projectName = (await vfs.getProject(data.projectId))?.name || projectName; } catch {}
+        markMcpActivity({
+          kind: 'run',
+          projectId: data.projectId,
+          projectName,
+          clientLabel: data.clientLabel || '',
+        });
+        // The run continues whatever conversation the project already has. It used to clear it
+        // first, which was an unrecoverable delete of the person's own chat (`clearEvents` writes
+        // an empty list) triggered by an outside client. A connector may add to the record here;
+        // it may not erase it. Only events from the task it started are replayed back to it.
+        const started = await get().startServerGeneration(data.projectId, data.prompt, Boolean(data.chatMode));
+        const taskId = get().generationTasks.get(data.projectId)?.serverTaskId;
+        body = started
+          ? { requestId: data.requestId, ok: true, taskId }
+          : { requestId: data.requestId, ok: false, error: 'This tab could not start the task. Its provider connection or model may not be set.' };
+      } catch (error) {
+        body = { requestId: data.requestId, ok: false, error: error instanceof Error ? error.message : 'Unknown error' }; // i18n-ignore: answered to the MCP client
+      }
+      // The notice belongs to a running task; if none started there is nothing to announce.
+      if (!body.ok) clearMcpActivity(data.projectId);
+      try {
+        await fetch('/api/mcp/agent-result', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+      } catch {
+        // The server times the request out on its own; nothing useful to do here.
+      }
+    };
+
     const client = new SSEClient({
       // A restarted server has no in-memory event buffer. Re-checking status on
       // each successful connection turns a recovered terminal task into UI state.
@@ -896,12 +1172,68 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           });
           return;
         }
+        if (event === 'model_switched') {
+          // A server run on "Free models" moved past a model; note it as a stop would be.
+          const sw = data as { provider?: string; fromModel?: string; outcome?: unknown };
+          const outcome = isStopOutcome(sw.outcome) ? sw.outcome : null;
+          if (outcome && sw.provider && sw.fromModel && sw.fromModel !== FREE_MODELS_FALLBACK) {
+            recordModelOutcome(sw.provider, sw.fromModel, outcome);
+          }
+        }
+        if (event === 'api_stopped') {
+          // A server-side run cannot write this browser's record of how models did, so the stop is
+          // noted here: the next suggestion then passes over the model that just failed.
+          const stop = data as { provider?: string; model?: string; errorCategory?: string };
+          const outcome = outcomeForStop(stop.errorCategory ?? '');
+          if (outcome && stop.provider && stop.model && stop.model !== FREE_MODELS_FALLBACK) {
+            recordModelOutcome(stop.provider, stop.model, outcome);
+          }
+        }
         if (event === 'build_requested') {
           handleBuildRequested(data as any);
           return;
         }
+        if (event === 'image_requested') {
+          handleImageRequested(data as unknown as Parameters<typeof handleImageRequested>[0]);
+          return;
+        }
+        if (event === 'search_requested') {
+          handleSearchRequested(data as any);
+          return;
+        }
+        if (event === 'mcp_deployment_changed') {
+          // Nothing to pull: deployments live on the server only. The page just has to re-read.
+          const d = data as { deploymentName?: string; action?: string; clientLabel?: string };
+          markMcpActivity({
+            kind: 'deploy',
+            projectId: `deployment:${String((data as { deploymentId?: string }).deploymentId ?? '')}`,
+            projectName: d.deploymentName || '',
+            clientLabel: d.clientLabel || '',
+            action: d.action,
+          });
+          notifyServerDeploymentsChanged();
+          return;
+        }
+        if (event === 'mcp_project_changed') {
+          // An MCP client changed the workspace database. Pull it into this tab so the project
+          // does not sit in Server Sync as "server only" or "server has updates".
+          handleMcpProjectChanged(data as { projectId: string; projectName: string; created: boolean });
+          return;
+        }
+        if (event === 'mcp_run_requested') {
+          // An MCP client asked for a task. The provider key is here, not on the server, so this
+          // tab starts it and reports the task id back.
+          handleMcpRunRequested(data as { requestId: string; projectId: string; prompt: string; chatMode: boolean; clientLabel?: string });
+          return;
+        }
         if (event === 'task_complete') {
           cancelPendingFileSync();
+          // A run the connector asked for is over, so stop saying it is happening.
+          clearMcpActivity(projectId);
+
+          // awaiting_user is a pause (e.g. a gated command awaiting the user's Allow/Deny), not a
+          // finish — the approval prompt is already in the chat. Don't celebrate or pull files.
+          const awaitingUser = data.exitReason === 'awaiting_user';
 
           const tasks = new Map(get().generationTasks);
           const task = [...tasks.values()].find((t) => t.serverTaskId && t.projectId === projectId && t.result === null);
@@ -918,13 +1250,15 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
             }
             set({ generationTasks: tasks, ...deriveScalarFields(tasks, get().projectId) });
             if (result === 'completed') {
-              if (data.result !== 'stopped') {
+              if (data.result !== 'stopped' && !awaitingUser) {
                 playTaskCompleteSound();
               }
-              toast.success(data.result === 'stopped' ? 'Task stopped' : 'Task completed');
-              pullAndCheckpointServerFiles(projectId, get).catch(err => {
-                logger.warn('[ServerGen] Post-completion pull failed:', err);
-              });
+              if (!awaitingUser) {
+                toast.success(translator()(data.result === 'stopped' ? 'orchestrator.taskStopped' : 'orchestrator.taskCompleted'));
+                pullAndCheckpointServerFiles(projectId, get).catch(err => {
+                  logger.warn('[ServerGen] Post-completion pull failed:', err);
+                });
+              }
             } else if (data.error) {
               toast.error(String(data.error), { duration: 5000 });
             }
@@ -933,9 +1267,7 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           return;
         }
         if (event === 'usage') {
-          if (data.totalCost != null && get().projectId === projectId) {
-            set({ projectCost: data.totalCost as number });
-          }
+          recordServerUsage(projectId, data, get, set);
           // Don't return — let it fall through to addDebugEvent so chat panel gets usage info
         }
 
@@ -944,24 +1276,39 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           const role = (data as any).message?.role;
           if (role === 'system') return; // System prompt is internal, client doesn't render it
           if (role === 'user') {
-            const localIdx = get().debugEvents.findLastIndex(
-              (e) => e.event === 'conversation_message' && e.data?.message?.role === 'user'
-            );
+            /**
+             * Merge into the message this tab posted for this run, and nothing else.
+             *
+             * `debugEvents` holds the viewed project's conversation, so for any other project the
+             * last user message in it belongs to a different chat. Matching on "the last user
+             * message" alone therefore swallowed the server's copy: a run started from the MCP
+             * connector landed on a tab that was not viewing the project, the server's user
+             * message merged into an unrelated older one, and the prompt never appeared in the
+             * chat at all. `awaitingServerEcho` marks the one local message still expecting this.
+             */
+            const localIdx = get().projectId === projectId
+              ? get().debugEvents.findLastIndex(
+                  (e) => e.event === 'conversation_message'
+                    && e.data?.message?.role === 'user'
+                    && e.data?.message?.ui_metadata?.awaitingServerEcho,
+                )
+              : -1;
             if (localIdx >= 0) {
               const serverMeta = (data as any).message?.ui_metadata;
-              if (serverMeta?.projectContext) {
-                set((state) => {
-                  const events = [...state.debugEvents];
-                  const existing = { ...events[localIdx] };
-                  existing.data = {
-                    ...existing.data,
-                    message: { ...existing.data.message, ui_metadata: { ...existing.data.message?.ui_metadata, ...serverMeta } },
-                  };
-                  existing.version = (existing.version ?? 1) + 1;
-                  events[localIdx] = existing;
-                  return { debugEvents: events };
-                });
-              }
+              set((state) => {
+                const events = [...state.debugEvents];
+                const existing = { ...events[localIdx] };
+                const merged = { ...existing.data.message?.ui_metadata, ...(serverMeta ?? {}) };
+                // The echo has arrived, so this message is no longer the one to merge into.
+                delete merged.awaitingServerEcho;
+                existing.data = {
+                  ...existing.data,
+                  message: { ...existing.data.message, ui_metadata: merged },
+                };
+                existing.version = (existing.version ?? 1) + 1;
+                events[localIdx] = existing;
+                return { debugEvents: events };
+              });
               return;
             }
           }
@@ -980,19 +1327,11 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         get().addDebugEvent(event, data, projectId);
 
         const isViewingThis = get().projectId === projectId;
-        if (event === 'error_paused') {
-          const tasks = new Map(get().generationTasks);
-          const t = [...tasks.values()].find((tt) => tt.serverTaskId && tt.projectId === projectId);
-          if (t) {
-            tasks.set(projectId, { ...t, paused: true, pausedMessage: (data?.message as string) || 'API error' });
-            set({ generationTasks: tasks });
-          }
-        }
         if ((event === 'iteration' || event === 'tool_status') && isViewingThis) {
           const t = get().generationTasks.get(projectId);
           if (t?.paused) {
             const tasks = new Map(get().generationTasks);
-            tasks.set(projectId, { ...t, paused: false, pausedMessage: null });
+            tasks.set(projectId, { ...t, paused: false });
             set({ generationTasks: tasks });
           }
         }
@@ -1012,6 +1351,42 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
   },
 
   startServerGeneration: async (projectId: string, prompt: string, chatMode: boolean, images?: PendingImage[], options?: StartGenerationOptions) => {
+    const projectName = get().projectName || '';
+
+    /**
+     * Claim the project before the first `await`, exactly as the browser path does.
+     *
+     * `isProjectGenerating` reads this map, so the one-task-per-project guard in `startGeneration`
+     * only holds once the task is in it — and a model resolve, a project delta sync, a checkpoint
+     * write and the POST all stand between the press and that point. The claim also flips
+     * `generating`, which is what disables the composer while they run.
+     *
+     * The body of an async function runs synchronously up to its first `await`, so setting it here
+     * closes the guard in the same tick the press opens it.
+     */
+    const claim = new Map(get().generationTasks);
+    claim.set(projectId, {
+      projectId,
+      projectName,
+      prompt: prompt.trim(),
+      // Filled in once the assignment resolves, like the browser path's.
+      model: '',
+      startedAt: Date.now(),
+      result: null,
+      paused: false,
+      orchestratorInstance: null,
+      persistedInstance: null,
+    });
+    set({ generationTasks: claim, ...deriveScalarFields(claim, get().projectId) });
+
+    /** Give the claim back. Every exit before the task is running has to call this, or the project
+     *  stays "generating" with nothing running and no way to stop it. */
+    const abandonClaim = () => {
+      const next = new Map(get().generationTasks);
+      next.delete(projectId);
+      set({ generationTasks: next, ...deriveScalarFields(next, get().projectId) });
+    };
+
     // Resolve the agent model from the global active template, mirroring
     // the browser-mode path.
     let assignment;
@@ -1019,26 +1394,58 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       assignment = await getProjectAssignment();
     } catch (err) {
       logger.error('[ServerGen] Failed to resolve project model assignment:', err);
-      toast.error('Could not resolve this project\'s model configuration. Check your provider settings.');
-      return;
+      toast.error(translator()('orchestrator.assignmentFailed'));
+      abandonClaim();
+      return false;
     }
     const provider = assignment.agent.provider;
     const providerConfig = getProvider(provider);
     const apiKey = configManager.getProviderApiKey(provider);
     const model = assignment.agent.model;
-    const projectName = get().projectName || 'Untitled';
 
     if (!model) {
-      toast.error(`No model selected for ${providerConfig.name}. Please select a model in settings.`);
-      return;
+      toast.error(translator()('orchestrator.noModelForProvider', { provider: providerConfig.name }));
+      abandonClaim();
+      return false;
     }
 
-    // Server-mode generation always requires an API key in the request body
-    // (the backend has no server-side auth resolution for the user's provider).
-    if (!apiKey) {
-      toast.error(`Please set your ${providerConfig.name} API key in settings`);
-      return;
+    // Server-mode generation carries the key in the request body (the backend has no
+    // server-side auth resolution for the user's provider). Local providers have none.
+    if (!apiKey && providerConfig.apiKeyRequired) {
+      toast.error(translator()('orchestrator.setApiKey', { provider: providerConfig.name }));
+      abandonClaim();
+      return false;
     }
+
+    // A message whose run stopped before any reply is dropped from the model's history when a new
+    // one replaces it, as a browser run does. Recorded here, ahead of the new message, so a later run
+    // rebuilds the history with the new message in it; dropped by the server instead, the record
+    // would land after it and leave it out.
+    if (prompt !== CONTINUE_AFTER_STOP_PROMPT) {
+      const history = conversationFromEvents(get().debugEvents);
+      if (history.at(-1)?.role === 'user') {
+        while (history.at(-1)?.role === 'user') history.pop();
+        get().addDebugEvent('conversation_replaced', { messages: history }, projectId);
+      }
+    }
+
+    // The message goes up before the slow work, not after it: everything above this point is
+    // local and fast (a config read), while the sync and the checkpoint write below are neither.
+    // `conversationHistory`, built further down, leaves it out: the server's `execute` adds the prompt.
+    // Build ui_metadata for the local user message (mirrors what the orchestrator produces)
+    const displayPrompt = options?.displayPrompt ?? prompt;
+    const uiMeta: Record<string, any> = { displayContent: displayPrompt, awaitingServerEcho: true };
+    if (options?.focusContext) uiMeta.focusContext = { domPath: options.focusContext.domPath, snippet: options.focusContext.outerHTML };
+    if (options?.placedBlocks?.length) uiMeta.semanticBlocks = options.placedBlocks.map((b: any) => ({ name: b.name, domPath: b.domPath, position: b.position, description: b.description }));
+
+    get().addDebugEvent('conversation_message', {
+      message: {
+        role: 'user',
+        content: prompt,
+        ui_metadata: uiMeta,
+      },
+    }, projectId);
+    get().addDebugEvent('waiting', {}, projectId);
 
     // A saved project is normally already pushed by the debounced auto-sync. Flush
     // that pending push first, then avoid serializing the entire VFS when its sync
@@ -1074,7 +1481,7 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
 
     // Snapshot current project state so the user can roll back after server generation
     try {
-      const cp = await checkpointManager.createCheckpoint(projectId, 'Pre-generation snapshot', { kind: 'auto' });
+      const cp = await checkpointManager.createCheckpoint(projectId, 'Pre-generation snapshot', { kind: 'auto', label: { key: 'preGeneration' } });
       get().addDebugEvent('checkpoint_created', {
         checkpointId: cp.id, description: cp.description, timestamp: cp.timestamp,
       }, projectId);
@@ -1085,28 +1492,26 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
     // Connect SSE before starting generation to avoid missing early events
     get().connectSSE();
 
-    // Build ui_metadata for the local user message (mirrors what the orchestrator produces)
-    const displayPrompt = options?.displayPrompt ?? prompt;
-    const uiMeta: Record<string, any> = { displayContent: displayPrompt };
-    if (options?.focusContext) uiMeta.focusContext = { domPath: options.focusContext.domPath, snippet: options.focusContext.outerHTML };
-    if (options?.placedBlocks?.length) uiMeta.semanticBlocks = options.placedBlocks.map((b: any) => ({ name: b.name, domPath: b.domPath, position: b.position, description: b.description }));
-
-    get().addDebugEvent('conversation_message', {
-      message: {
-        role: 'user',
-        content: prompt,
-        ui_metadata: uiMeta,
-      },
-    }, projectId);
-    get().addDebugEvent('waiting', {}, projectId);
-
-    const conversationHistory = get().debugEvents
-      .filter((e) => e.event === 'conversation_message')
-      .map((e) => e.data.message);
+    // The message added above is still awaiting the server's echo; any other message is history.
+    const conversationHistory = conversationFromEvents(get().debugEvents)
+      .filter((m) => !(m?.ui_metadata as { awaitingServerEcho?: boolean } | undefined)?.awaitingServerEcho);
 
     // Extract workspace ID from URL path (/w/{workspaceId}/...)
     const wsMatch = typeof window !== 'undefined' ? window.location.pathname.match(/^\/w\/([^/]+)/) : null;
     const workspaceId = wsMatch?.[1];
+
+    // Web-search config for the server-side fallback (used only if no browser answers a delegated
+    // search). The default path delegates back to this browser; this carries the key for headless.
+    const wsProvider = configManager.getWebSearchProvider();
+    const webSearch = wsProvider
+      ? {
+          provider: wsProvider,
+          key: (wsProvider === 'tavily' || wsProvider === 'firecrawl' || wsProvider === 'brave')
+            ? (configManager.getWebSearchKey(wsProvider) || undefined)
+            : undefined,
+          searxngUrl: wsProvider === 'searxng' ? (configManager.getSearxngUrl() || undefined) : undefined,
+        }
+      : undefined;
 
     // Build execute options for the server orchestrator
     const imageData = images?.map(img => ({ data: img.data, mediaType: img.mediaType }));
@@ -1125,7 +1530,7 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           projectId,
-          projectName,
+          projectName: projectName || undefined,
           prompt,
           model,
           apiKey,
@@ -1133,46 +1538,59 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           providerConfig: { provider },
           permissionMode: configManager.getPermissionMode(),
           permissionOverrides: configManager.getPermissionOverrides(),
+          webSearchAvailable: configManager.isWebSearchConfigured(),
+          ...(webSearch ? { webSearch } : {}),
+          imageGenAvailable: imageModelFor(assignment) !== null,
           conversationHistory,
           ...(Object.keys(executeOptions).length > 0 ? { executeOptions } : {}),
           generationParams: {
             reasoningEnabled: configManager.getReasoningEnabled(model),
             compactionEnabled: configManager.isCompactionEnabled(provider),
             compactionLimit: configManager.getCompactionLimit(provider),
+            localContextLength: configManager.getLocalContextLength(provider),
             debugStreamEnabled: configManager.getDebugStreamEnabled(),
             modelPricing: {},
             cachedModels: configManager.getCachedModels(provider)?.models ?? [],
+            ...(isFreeModels(model) ? { freeModelCandidates: await freeModelCandidates(provider) } : {}),
           },
         }),
       });
 
       if (!response.ok) {
         const error = await response.json().catch(() => ({}));
-        toast.error((error as any).error || 'Failed to start server generation');
-        return;
+        toast.error((error as any).error || translator()('orchestrator.serverStartFailed'));
+        abandonClaim();
+        return false;
       }
 
       ({ taskId } = await response.json());
     } catch {
-      toast.error('Failed to connect to server for generation');
-      return;
+      toast.error(translator()('orchestrator.serverConnectFailed'));
+      abandonClaim();
+      return false;
     }
 
+    // Merged onto the claim rather than replacing it. The claim exists for the whole of the work
+    // above, so an SSE event (a pause, a result) can have reached the task already; a fresh object
+    // here would put `paused` and `result` back to their defaults and lose it.
     const tasks = new Map(get().generationTasks);
+    const claimed = tasks.get(projectId);
     tasks.set(projectId, {
-      projectId,
-      projectName,
+      ...(claimed ?? {
+        projectId,
+        projectName,
+        startedAt: Date.now(),
+        result: null,
+        paused: false,
+        orchestratorInstance: null,
+        persistedInstance: null,
+      }),
       prompt,
       model,
-      startedAt: Date.now(),
-      result: null,
-      paused: false,
-      pausedMessage: null,
-      orchestratorInstance: null,
-      persistedInstance: null,
       serverTaskId: taskId,
     });
     set({ generationTasks: tasks, ...deriveScalarFields(tasks, get().projectId) });
+    return true;
   },
 
   dismissGenerationResult: (projectId?: string) => {
@@ -1197,7 +1615,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
 
       const { tasks: serverTasks } = await response.json();
       const generationTasks = new Map(get().generationTasks);
-      let needSSE = false;
 
       const serverProjectIds = new Set<string>();
 
@@ -1216,7 +1633,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
       for (const [, serverTask] of latestByProject) {
 
         if (serverTask.status === 'running' || serverTask.status === 'paused') {
-          needSSE = true;
           generationTasks.set(serverTask.projectId, {
             projectId: serverTask.projectId,
             projectName: serverTask.projectName || '',
@@ -1225,7 +1641,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
             startedAt: serverTask.startedAt,
             result: null,
             paused: serverTask.status === 'paused',
-            pausedMessage: null,
             orchestratorInstance: null,
             persistedInstance: null,
             serverTaskId: serverTask.taskId,
@@ -1236,7 +1651,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           if (existing && existing.result !== null) continue;
 
           const result = serverTask.status === 'completed' ? 'completed' as const : 'failed' as const;
-          needSSE = true;
 
           generationTasks.set(serverTask.projectId, {
             projectId: serverTask.projectId,
@@ -1246,7 +1660,6 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
             startedAt: serverTask.startedAt,
             result,
             paused: false,
-            pausedMessage: null,
             orchestratorInstance: null,
             persistedInstance: null,
             serverTaskId: serverTask.taskId,
@@ -1277,24 +1690,20 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           generationTasks.set(pid, { ...task, result: 'unavailable' });
           get().addDebugEvent('task_complete', {
             result: 'unavailable',
-            error: 'Generation status expired — outcome unknown',
+            error: 'Generation status expired — outcome unknown', // i18n-ignore: debug event data
             recovered: true,
           }, pid);
         }
       }
 
-      const hasRunning = [...generationTasks.values()].some(t => t.result === null);
       set({ generationTasks, ...deriveScalarFields(generationTasks, get().projectId) });
-      if (needSSE) {
-        get().connectSSE();
-        // If no tasks are actively running, disconnect after replay completes
-        if (!hasRunning) {
-          setTimeout(() => {
-            const stillRunning = [...get().generationTasks.values()].some(t => t.result === null);
-            if (!stillRunning) get().disconnectSSE();
-          }, 5000);
-        }
-      }
+      // Hold the channel open for as long as the tab is, rather than only while a task runs.
+      // The server uses it to ask this tab for things it cannot do itself: run an agent task with
+      // the provider key that lives here, or pull a project an MCP client just changed. It used to
+      // connect only when there was a task to reattach and drop five seconds later if none were
+      // running, so those requests arrived at nobody and the caller was told no tab was open.
+      // `connectSSE` returns early when already connected.
+      get().connectSSE();
     } catch {
       // Non-critical — tasks will be picked up on next page load
     } finally {

@@ -1,0 +1,133 @@
+import { describe, it, expect } from 'vitest';
+
+import {
+  MAX_DISPLAY_NAME,
+  MAX_EMAIL,
+  isValidReviewEmail,
+  validateParticipantProfile,
+} from '../participant-input';
+
+/**
+ * A participant names themselves and optionally leaves an address for the digest. The address is
+ * later interpolated into an outgoing message, so its shape is settled here, before it is stored —
+ * a malformed one caught at send time has already been persisted and handed to the mailer.
+ */
+
+describe('isValidReviewEmail', () => {
+  it('accepts ordinary addresses', () => {
+    expect(isValidReviewEmail('dana@example.com')).toBe(true);
+    expect(isValidReviewEmail('dana+review@sub.example.co.uk')).toBe(true);
+    expect(isValidReviewEmail('d.a_n-a@example-agency.io')).toBe(true);
+  });
+
+  it('rejects malformed addresses', () => {
+    for (const value of [
+      '',
+      'not-an-email',
+      '@example.com',
+      'dana@',
+      'dana@@example.com',
+      'dana@example',
+      'dana@.com',
+      'dana@example.',
+      'dana@-example.com',
+      'dana example@example.com',
+      'dana@exam ple.com',
+      '.dana@example.com',
+      'dana.@example.com',
+    ]) {
+      expect(isValidReviewEmail(value), value).toBe(false);
+    }
+  });
+
+  it('rejects header and envelope injection attempts', () => {
+    // These are the ones that matter: a stored address containing a newline or a comma becomes a
+    // second recipient, or a forged header, once it reaches an SMTP envelope.
+    for (const value of [
+      'dana@example.com\r\nBcc: victim@example.com',
+      'dana@example.com\nBcc: victim@example.com',
+      'dana@example.com, victim@example.com',
+      'dana@example.com;victim@example.com',
+      'Dana <dana@example.com>',
+      'dana@example.com\0',
+      'dana@example.com\t',
+    ]) {
+      expect(isValidReviewEmail(value), JSON.stringify(value)).toBe(false);
+    }
+  });
+
+  it('rejects an address longer than the cap', () => {
+    const long =
+      `dana@${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(60)}.${'e'.repeat(60)}.com`;
+    expect(long.length).toBeGreaterThan(MAX_EMAIL);
+    expect(isValidReviewEmail(long)).toBe(false);
+  });
+
+  it('rejects a local part longer than a mailbox may be', () => {
+    expect(isValidReviewEmail(`${'a'.repeat(65)}@example.com`)).toBe(false);
+    expect(isValidReviewEmail(`${'a'.repeat(64)}@example.com`)).toBe(true);
+  });
+});
+
+describe('validateParticipantProfile', () => {
+  it('accepts a name on its own', () => {
+    const result = validateParticipantProfile({ display_name: 'Dana' });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.displayName).toBe('Dana');
+  });
+
+  it('accepts a name with a valid email and rejects one with a malformed email', () => {
+    const good = validateParticipantProfile({ display_name: 'Dana', email: 'dana@example.com' });
+    expect(good.ok).toBe(true);
+    if (good.ok) expect(good.value.email).toBe('dana@example.com');
+
+    const bad = validateParticipantProfile({ display_name: 'Dana', email: 'dana@example.com, x@y.com' });
+    expect(bad.ok).toBe(false);
+  });
+
+  it('rejects an over-long email before it can be stored', () => {
+    const result = validateParticipantProfile({
+      display_name: 'Dana',
+      email: `${'a'.repeat(MAX_EMAIL)}@example.com`,
+    });
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('requires a non-empty name and caps its length', () => {
+    expect(validateParticipantProfile({}).ok).toBe(false);
+    expect(validateParticipantProfile({ display_name: '   ' }).ok).toBe(false);
+    expect(validateParticipantProfile({ display_name: 7 }).ok).toBe(false);
+    expect(validateParticipantProfile({ display_name: 'a'.repeat(MAX_DISPLAY_NAME) }).ok).toBe(true);
+    expect(validateParticipantProfile({ display_name: 'a'.repeat(MAX_DISPLAY_NAME + 1) }).ok).toBe(false);
+  });
+
+  it('ignores a participant id supplied in the body', () => {
+    // The only id that may be written is the one the cookie proved; a body-supplied one must not
+    // reach the caller of this function at all, so there is nothing to forget to strip downstream.
+    const result = validateParticipantProfile({
+      id: 'victim-participant',
+      participant_id: 'victim-participant',
+      participantId: 'victim-participant',
+      display_name: 'Dana',
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const carried = result.value as unknown as Record<string, unknown>;
+    expect(carried.id).toBeUndefined();
+    expect(carried.participantId).toBeUndefined();
+    expect(carried.participant_id).toBeUndefined();
+    expect(JSON.stringify(result.value)).not.toContain('victim-participant');
+  });
+
+  it('does not let the body grant the team badge', () => {
+    const result = validateParticipantProfile({ display_name: 'Dana', is_team: true, isTeam: true });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect((result.value as unknown as Record<string, unknown>).isTeam).toBeUndefined();
+  });
+});

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useMemo } from 'react';
+import { useTranslations } from 'next-intl';
 import { getLoginUrl } from '@/lib/config/storage';
 import {
   Building2,
@@ -13,6 +14,8 @@ import {
   ChevronDown,
   UserPlus,
   UserMinus,
+  FolderOpen,
+  Globe,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
@@ -34,6 +37,10 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { toast } from 'sonner';
 import { logger } from '@/lib/utils';
+import { useLocalFormat } from '@/lib/i18n/use-local-format';
+import { PageShell, PageHeader, PageBody } from '@/components/ui/page-shell';
+import { useRoleLabel } from './role-label';
+import { apiFetch } from '@/lib/api/backend-status';
 
 interface WorkspaceMember {
   userId: string;
@@ -41,6 +48,18 @@ interface WorkspaceMember {
   displayName: string | null;
   role: string;
   joinedAt: string;
+}
+
+interface WorkspaceProject {
+  id: string;
+  name: string;
+  updatedAt: string;
+}
+
+interface WorkspaceDeployment {
+  id: string;
+  slug: string | null;
+  customDomain: string | null;
 }
 
 interface WorkspaceInfo {
@@ -60,9 +79,15 @@ interface WorkspaceInfo {
 
 interface WorkspaceDetail extends WorkspaceInfo {
   members: WorkspaceMember[];
+  projects: WorkspaceProject[];
+  deployments: WorkspaceDeployment[];
 }
 
 export function WorkspacesView() {
+  const t = useTranslations('admin');
+  const roleLabel = useRoleLabel();
+  const { dateTime } = useLocalFormat();
+  const tc = useTranslations('common');
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -104,7 +129,7 @@ export function WorkspacesView() {
   const loadWorkspaces = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/workspaces');
+      const res = await apiFetch('/api/admin/workspaces');
       if (res.status === 401) {
         window.location.href = getLoginUrl();
         return;
@@ -114,7 +139,7 @@ export function WorkspacesView() {
       setWorkspaces(data.workspaces);
     } catch (err) {
       logger.error('[WorkspacesView] Failed to load workspaces:', err);
-      toast.error('Failed to load workspaces');
+      toast.error(t('loadWorkspacesFailed'));
     } finally {
       setLoading(false);
     }
@@ -135,7 +160,7 @@ export function WorkspacesView() {
     if (!editWorkspace) return;
     setSaving(true);
     try {
-      const res = await fetch(`/api/admin/workspaces/${editWorkspace.id}`, {
+      const res = await apiFetch(`/api/admin/workspaces/${editWorkspace.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -147,19 +172,18 @@ export function WorkspacesView() {
       });
       if (!res.ok) {
         const error = await res.json();
-        throw new Error(error.error || 'Failed to update workspace');
+        throw new Error(error.error || t('updateWorkspaceFailed'));
       }
-      toast.success('Workspace updated');
+      toast.success(t('workspaceUpdated'));
       setShowEditDialog(false);
       setEditWorkspace(null);
       await loadWorkspaces();
-      // Refresh detail if expanded
       if (expandedId === editWorkspace.id) {
         await loadDetail(editWorkspace.id);
       }
     } catch (err) {
       logger.error('[WorkspacesView] Failed to update workspace:', err);
-      toast.error(err instanceof Error ? err.message : 'Failed to update workspace');
+      toast.error(err instanceof Error ? err.message : t('updateWorkspaceFailed'));
     } finally {
       setSaving(false);
     }
@@ -167,12 +191,12 @@ export function WorkspacesView() {
 
   const handleCreate = async () => {
     if (!createForm.name || !createForm.ownerEmail) {
-      toast.error('Workspace name and owner email are required');
+      toast.error(t('workspaceNameOwnerRequired'));
       return;
     }
     setSaving(true);
     try {
-      const res = await fetch('/api/admin/workspaces', {
+      const res = await apiFetch('/api/admin/workspaces', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -182,29 +206,29 @@ export function WorkspacesView() {
       });
       if (!res.ok) {
         const error = await res.json();
-        throw new Error(error.error || 'Failed to create workspace');
+        throw new Error(error.error || t('createWorkspaceFailed'));
       }
-      toast.success('Workspace created');
+      toast.success(t('workspaceCreated'));
       setShowCreateDialog(false);
       setCreateForm({ name: '', ownerEmail: '' });
       await loadWorkspaces();
     } catch (err) {
       logger.error('[WorkspacesView] Failed to create workspace:', err);
-      toast.error(err instanceof Error ? err.message : 'Failed to create workspace');
+      toast.error(err instanceof Error ? err.message : t('createWorkspaceFailed'));
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (ws: WorkspaceInfo) => {
-    if (!confirm(`Delete workspace "${ws.name}"? This cannot be undone.`)) return;
+    if (!confirm(t('confirmDeleteWorkspace', { name: ws.name }))) return;
     try {
-      const res = await fetch(`/api/admin/workspaces/${ws.id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/admin/workspaces/${ws.id}`, { method: 'DELETE' });
       if (!res.ok) {
         const error = await res.json();
-        throw new Error(error.error || 'Failed to delete workspace');
+        throw new Error(error.error || t('deleteWorkspaceFailed'));
       }
-      toast.success('Workspace deleted');
+      toast.success(t('workspaceDeleted'));
       if (expandedId === ws.id) {
         setExpandedId(null);
         setWorkspaceDetail(null);
@@ -212,20 +236,20 @@ export function WorkspacesView() {
       await loadWorkspaces();
     } catch (err) {
       logger.error('[WorkspacesView] Failed to delete workspace:', err);
-      toast.error(err instanceof Error ? err.message : 'Failed to delete workspace');
+      toast.error(err instanceof Error ? err.message : t('deleteWorkspaceFailed'));
     }
   };
 
   const loadDetail = async (wsId: string) => {
     setLoadingDetail(true);
     try {
-      const res = await fetch(`/api/admin/workspaces/${wsId}`);
+      const res = await apiFetch(`/api/admin/workspaces/${wsId}`);
       if (!res.ok) throw new Error('Failed to load workspace details');
       const data = await res.json();
       setWorkspaceDetail(data);
     } catch (err) {
       logger.error('[WorkspacesView] Failed to load workspace details:', err);
-      toast.error('Failed to load workspace details');
+      toast.error(t('loadWorkspaceDetailsFailed'));
       setExpandedId(null);
     } finally {
       setLoadingDetail(false);
@@ -244,51 +268,51 @@ export function WorkspacesView() {
 
   const handleAddMember = async () => {
     if (!expandedId || !addMemberForm.email) {
-      toast.error('Email is required');
+      toast.error(t('emailRequired'));
       return;
     }
     setAddingMember(true);
     try {
-      const res = await fetch(`/api/admin/workspaces/${expandedId}/access`, {
+      const res = await apiFetch(`/api/admin/workspaces/${expandedId}/access`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: addMemberForm.email, role: addMemberForm.role }),
       });
       if (!res.ok) {
         const error = await res.json();
-        throw new Error(error.error || 'Failed to add member');
+        throw new Error(error.error || t('addMemberFailed'));
       }
-      toast.success('Member added');
+      toast.success(t('memberAdded'));
       setShowAddMemberDialog(false);
       setAddMemberForm({ email: '', role: 'editor' });
       await loadDetail(expandedId);
       await loadWorkspaces();
     } catch (err) {
       logger.error('[WorkspacesView] Failed to add member:', err);
-      toast.error(err instanceof Error ? err.message : 'Failed to add member');
+      toast.error(err instanceof Error ? err.message : t('addMemberFailed'));
     } finally {
       setAddingMember(false);
     }
   };
 
   const handleRemoveMember = async (wsId: string, userId: string, memberEmail: string) => {
-    if (!confirm(`Remove ${memberEmail} from this workspace?`)) return;
+    if (!confirm(t('confirmRemoveMember', { email: memberEmail }))) return;
     try {
-      const res = await fetch(`/api/admin/workspaces/${wsId}/access`, {
+      const res = await apiFetch(`/api/admin/workspaces/${wsId}/access`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ userId }),
       });
       if (!res.ok) {
         const error = await res.json();
-        throw new Error(error.error || 'Failed to remove member');
+        throw new Error(error.error || t('removeMemberFailed'));
       }
-      toast.success('Member removed');
+      toast.success(t('memberRemoved'));
       await loadDetail(wsId);
       await loadWorkspaces();
     } catch (err) {
       logger.error('[WorkspacesView] Failed to remove member:', err);
-      toast.error(err instanceof Error ? err.message : 'Failed to remove member');
+      toast.error(err instanceof Error ? err.message : t('removeMemberFailed'));
     }
   };
 
@@ -304,7 +328,7 @@ export function WorkspacesView() {
 
   const formatDate = (dateStr: string) => {
     try {
-      return new Date(dateStr).toLocaleDateString(undefined, {
+      return dateTime(dateStr, {
         year: 'numeric',
         month: 'short',
         day: 'numeric',
@@ -326,7 +350,7 @@ export function WorkspacesView() {
     return (
       <div className="h-full flex items-center justify-center">
         <div className="text-center text-muted-foreground">
-          <p>Workspace management is only available in Server Mode</p>
+          <p>{t('workspacesServerOnly')}</p>
         </div>
       </div>
     );
@@ -337,7 +361,7 @@ export function WorkspacesView() {
       <div className="h-full flex items-center justify-center">
         <div className="text-center">
           <Spinner size={48} color="#f97316" className="mx-auto" />
-          <p className="mt-4">Loading workspaces...</p>
+          <p className="mt-4">{t('loadingWorkspaces')}</p>
         </div>
       </div>
     );
@@ -345,131 +369,135 @@ export function WorkspacesView() {
 
   return (
     <>
-      <div className="h-full flex flex-col">
-        {/* Toolbar */}
-        <div className="pt-4 px-4 pb-3 sm:pt-6 sm:px-6 sm:pb-3 shrink-0">
-          <div className="mx-auto max-w-7xl flex flex-col sm:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Search workspaces..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <Button onClick={() => setShowCreateDialog(true)} size="sm" className="gap-2">
-                <Plus className="h-4 w-4" />
-                <span>New Workspace</span>
-              </Button>
-            </div>
+      <PageShell>
+        <PageHeader title={tc('terms.workspaces')}>
+          <div className="flex items-center shrink-0">
+            <Button onClick={() => setShowCreateDialog(true)} size="sm" className="gap-2">
+              <Plus className="h-4 w-4" />
+              <span>{t('newWorkspace')}</span>
+            </Button>
           </div>
-        </div>
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+            <Input
+              placeholder={t('searchWorkspaces')}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="pl-9"
+            />
+          </div>
+        </PageHeader>
 
         {/* Workspace List */}
-        <div className="flex-1 px-4 pt-3 pb-4 sm:px-6 sm:pt-3 sm:pb-6 overflow-auto">
-          <div className="mx-auto max-w-7xl">
+        <PageBody fill>
             {filteredWorkspaces.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 text-center">
                 <Building2 className="h-16 w-16 text-muted-foreground mb-4" />
                 {workspaces.length === 0 ? (
                   <>
-                    <h2 className="text-xl font-semibold mb-2">No Workspaces Yet</h2>
+                    <h2 className="text-xl font-semibold mb-2">{t('noWorkspacesYet')}</h2>
                     <p className="text-muted-foreground mb-4 max-w-md">
-                      Create your first workspace by clicking the &quot;New Workspace&quot; button above.
+                      {t('firstWorkspaceHint')}
                     </p>
                   </>
                 ) : (
                   <>
-                    <h2 className="text-xl font-semibold mb-2">No workspaces found</h2>
+                    <h2 className="text-xl font-semibold mb-2">{t('noWorkspacesFound')}</h2>
                     <p className="text-muted-foreground mb-4 max-w-md">
-                      Try adjusting your search criteria
+                      {t('tryAdjustingSearch')}
                     </p>
                   </>
                 )}
               </div>
             ) : (
-              <div className="space-y-2">
-                {filteredWorkspaces.map((ws) => {
-                  const isExpanded = expandedId === ws.id;
-                  return (
-                    <div key={ws.id} className="rounded-lg border bg-card overflow-hidden">
-                      <div
-                        className="flex items-center gap-4 p-4 hover:bg-accent/50 transition-colors cursor-pointer"
-                        onClick={() => handleToggleExpand(ws.id)}
-                      >
-                        {/* Expand chevron */}
-                        <div className="shrink-0 text-muted-foreground">
-                          {isExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                        </div>
-
-                        {/* Workspace Info */}
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-medium truncate">{ws.name}</span>
+              <div className="@container flex-1 min-h-0 overflow-auto border rounded-lg">
+                <table className="w-full table-auto border-collapse">
+                  <thead className="sticky top-0 z-10">
+                    <tr>
+                      <th className="bg-muted p-[6px_10px] border-b select-none"></th>
+                      <th className="bg-muted text-[11px] font-medium text-muted-foreground text-left p-[6px_10px] border-b whitespace-nowrap select-none w-full">{tc('labels.workspace')}</th>
+                      <th className="@max-5xl:hidden bg-muted text-[11px] font-medium text-muted-foreground text-left p-[6px_10px] border-b whitespace-nowrap select-none">{t('members')}</th>
+                      <th className="@max-5xl:hidden bg-muted text-[11px] font-medium text-muted-foreground text-left p-[6px_10px] border-b whitespace-nowrap select-none">{tc('terms.projects')}</th>
+                      <th className="@max-5xl:hidden bg-muted text-[11px] font-medium text-muted-foreground text-left p-[6px_10px] border-b whitespace-nowrap select-none">{tc('terms.deployments')}</th>
+                      <th className="bg-muted text-[11px] font-medium text-muted-foreground text-left p-[6px_10px] border-b whitespace-nowrap select-none">{tc('labels.created')}</th>
+                      <th className="bg-muted p-[6px_10px] border-b select-none"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredWorkspaces.map((ws) => {
+                      const isExpanded = expandedId === ws.id;
+                      return (
+                        <React.Fragment key={ws.id}>
+                          <tr
+                            className="border-b border-border/50 hover:bg-muted/50 cursor-pointer h-[44px]"
+                            onClick={() => handleToggleExpand(ws.id)}
+                          >
+                            <td className="p-[4px_10px] align-middle text-muted-foreground">
+                              {isExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                            </td>
+                            <td className="w-full p-[4px_10px] text-[13px] align-middle overflow-hidden" style={{ maxWidth: 0 }}>
+                              <div className="min-w-0">
+                                <span className="block font-medium text-foreground text-[13px] truncate">{ws.name}</span>
+                                {ws.ownerEmail && <span className="block text-[11px] text-muted-foreground truncate">{t('ownerIs', { email: ws.ownerEmail })}</span>}
+                              </div>
+                            </td>
+                            <td className="@max-5xl:hidden p-[4px_10px] text-[13px] text-muted-foreground align-middle whitespace-nowrap tabular-nums">{ws.memberCount}</td>
+                            <td className="@max-5xl:hidden p-[4px_10px] text-[13px] text-muted-foreground align-middle whitespace-nowrap tabular-nums">{ws.projectCount}</td>
+                            <td className="@max-5xl:hidden p-[4px_10px] text-[13px] text-muted-foreground align-middle whitespace-nowrap tabular-nums">{ws.deploymentCount}</td>
+                            <td className="p-[4px_10px] text-[13px] text-muted-foreground align-middle whitespace-nowrap">{formatDate(ws.createdAt)}</td>
+                            <td className="p-[4px_10px] align-middle whitespace-nowrap text-right" onClick={(e) => e.stopPropagation()}>
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button variant="ghost" size="xs" className="px-1">
+                                    <MoreHorizontal className="h-4 w-4" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end">
+                                  <DropdownMenuItem onClick={() => handleOpenEdit(ws)}>
+                                    <Pencil className="h-4 w-4 mr-2" />
+                                    {tc('actions.edit')}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onClick={() => handleDelete(ws)}
+                                    className="text-destructive focus:text-destructive"
+                                  >
+                                    <Trash2 className="h-4 w-4 mr-2" />
+                                    {tc('actions.delete')}
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-muted/30 border-b border-border/50">
+                              <td></td>
+                              <td colSpan={6} className="p-[4px_10px] pb-4 align-top">
+                          {/* The counts the row drops at narrow widths, shown only there so the panel
+                              does not repeat columns already on screen. */}
+                          <div className="@5xl:hidden mb-3 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-muted-foreground">
+                            <span>{t('members')}{' '}<span className="text-foreground tabular-nums">{ws.memberCount}</span></span>
+                            <span>{tc('terms.projects')}{' '}<span className="text-foreground tabular-nums">{ws.projectCount}</span></span>
+                            <span>{tc('terms.deployments')}{' '}<span className="text-foreground tabular-nums">{ws.deploymentCount}</span></span>
                           </div>
-                          <div className="text-sm text-muted-foreground mt-1 flex items-center gap-3 flex-wrap">
-                            {ws.ownerEmail && (
-                              <span>Owner: {ws.ownerEmail}</span>
-                            )}
-                            <span>{ws.memberCount} {ws.memberCount === 1 ? 'member' : 'members'}</span>
-                            <span>{ws.projectCount} {ws.projectCount === 1 ? 'project' : 'projects'}</span>
-                            <span>Created {formatDate(ws.createdAt)}</span>
-                          </div>
-                        </div>
-
-                        {/* Actions */}
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-8 w-8 p-0"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem onClick={() => handleOpenEdit(ws)}>
-                              <Pencil className="h-4 w-4 mr-2" />
-                              Edit
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={() => handleDelete(ws)}
-                              className="text-destructive focus:text-destructive"
-                            >
-                              <Trash2 className="h-4 w-4 mr-2" />
-                              Delete
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-
-                      {/* Expanded members section */}
-                      {isExpanded && (
-                        <div className="border-t bg-muted/30 px-4 py-3 pl-12">
                           {loadingDetail ? (
                             <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
                               <Spinner size={16} color="#f97316" />
-                              <span>Loading members...</span>
+                              <span>{t('loadingDetails')}</span>
                             </div>
                           ) : workspaceDetail ? (
-                            <div className="space-y-3">
-                              {/* Stats row */}
+                            <div className="space-y-4">
+                              {/* Quotas row */}
                               <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                                <span>Max projects: {workspaceDetail.maxProjects}</span>
-                                <span>Max deployments: {workspaceDetail.maxDeployments}</span>
-                                <span>Max storage: {workspaceDetail.maxStorageMb} MB</span>
-                                <span>Deployments: {workspaceDetail.deploymentCount}</span>
+                                <span>{t('quotaProjects', { count: workspaceDetail.maxProjects })}</span>
+                                <span>{t('quotaDeployments', { count: workspaceDetail.maxDeployments })}</span>
+                                <span>{t('quotaStorage', { mb: workspaceDetail.maxStorageMb })}</span>
                               </div>
 
                               {/* Members */}
                               <div>
                                 <div className="flex items-center justify-between mb-2">
                                   <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-                                    Members ({workspaceDetail.members.length})
+                                    {t('membersCount', { count: workspaceDetail.members.length })}
                                   </div>
                                   <Button
                                     size="sm"
@@ -481,7 +509,7 @@ export function WorkspacesView() {
                                     }}
                                   >
                                     <UserPlus className="h-3 w-3" />
-                                    Add Member
+                                    {t('addMemberTitle')}
                                   </Button>
                                 </div>
                                 {workspaceDetail.members.length > 0 ? (
@@ -496,7 +524,7 @@ export function WorkspacesView() {
                                           <div className="flex items-center gap-2 flex-wrap">
                                             <span className="font-medium truncate">{member.email}</span>
                                             <Badge variant={roleBadgeVariant(member.role)} className="text-xs">
-                                              {member.role}
+                                              {roleLabel(member.role)}
                                             </Badge>
                                           </div>
                                           {member.displayName && (
@@ -515,7 +543,7 @@ export function WorkspacesView() {
                                               e.stopPropagation();
                                               handleRemoveMember(ws.id, member.userId, member.email);
                                             }}
-                                            title="Remove member"
+                                            title={t('removeMember')}
                                           >
                                             <UserMinus className="h-3.5 w-3.5" />
                                           </Button>
@@ -524,41 +552,97 @@ export function WorkspacesView() {
                                     ))}
                                   </div>
                                 ) : (
-                                  <div className="text-sm text-muted-foreground py-1">No members</div>
+                                  <div className="text-sm text-muted-foreground py-1">{t('noMembers')}</div>
+                                )}
+                              </div>
+
+                              {/* Projects */}
+                              <div>
+                                <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+                                  {t('projectsCount', { count: workspaceDetail.projects?.length ?? workspaceDetail.projectCount })}
+                                </div>
+                                {workspaceDetail.projects && workspaceDetail.projects.length > 0 ? (
+                                  <div className="space-y-1">
+                                    {workspaceDetail.projects.map((project) => (
+                                      <div
+                                        key={project.id}
+                                        className="flex items-center gap-3 text-sm p-2 rounded bg-background/60"
+                                      >
+                                        <FolderOpen className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                        <span className="flex-1 min-w-0 truncate font-medium">{project.name}</span>
+                                        <span className="text-xs text-muted-foreground shrink-0">
+                                          {t('updatedOn', { date: formatDate(project.updatedAt) })}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="text-sm text-muted-foreground py-1">{t('noProjects')}</div>
+                                )}
+                              </div>
+
+                              {/* Deployments */}
+                              <div>
+                                <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+                                  {t('deploymentsCount', { count: workspaceDetail.deployments?.length ?? workspaceDetail.deploymentCount })}
+                                </div>
+                                {workspaceDetail.deployments && workspaceDetail.deployments.length > 0 ? (
+                                  <div className="space-y-1">
+                                    {workspaceDetail.deployments.map((deployment) => (
+                                      <div
+                                        key={deployment.id}
+                                        className="flex items-center gap-3 text-sm p-2 rounded bg-background/60"
+                                      >
+                                        <Globe className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                                        <span className="flex-1 min-w-0 truncate font-medium">
+                                          {deployment.slug || deployment.id.slice(0, 8)}
+                                        </span>
+                                        {deployment.customDomain && (
+                                          <Badge variant="outline" className="text-xs shrink-0">
+                                            {deployment.customDomain}
+                                          </Badge>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="text-sm text-muted-foreground py-1">{t('noDeployments')}</div>
                                 )}
                               </div>
                             </div>
                           ) : null}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
-          </div>
-        </div>
-      </div>
+        </PageBody>
+      </PageShell>
 
       {/* Edit Workspace Dialog */}
       <Dialog open={showEditDialog} onOpenChange={(open) => { setShowEditDialog(open); if (!open) setEditWorkspace(null); }}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Edit Workspace</DialogTitle>
+            <DialogTitle>{t('editWorkspace')}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <Label htmlFor="edit-name">Name</Label>
+              <Label htmlFor="edit-name">{tc('labels.name')}</Label>
               <Input
                 id="edit-name"
                 value={editForm.name}
                 onChange={(e) => setEditForm(f => ({ ...f, name: e.target.value }))}
-                placeholder="Workspace name"
+                placeholder={t('workspaceNamePlaceholder')}
               />
             </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-2">
-                <Label htmlFor="edit-maxProjects">Max Projects</Label>
+                <Label htmlFor="edit-maxProjects">{t('maxProjects')}</Label>
                 <Input
                   id="edit-maxProjects"
                   type="number"
@@ -568,7 +652,7 @@ export function WorkspacesView() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="edit-maxDeployments">Max Deploys</Label>
+                <Label htmlFor="edit-maxDeployments">{t('maxDeploys')}</Label>
                 <Input
                   id="edit-maxDeployments"
                   type="number"
@@ -578,7 +662,7 @@ export function WorkspacesView() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="edit-maxStorage">Storage (MB)</Label>
+                <Label htmlFor="edit-maxStorage">{t('storageMb')}</Label>
                 <Input
                   id="edit-maxStorage"
                   type="number"
@@ -590,9 +674,9 @@ export function WorkspacesView() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setShowEditDialog(false); setEditWorkspace(null); }}>Cancel</Button>
+            <Button variant="outline" onClick={() => { setShowEditDialog(false); setEditWorkspace(null); }}>{tc('actions.cancel')}</Button>
             <Button onClick={handleSaveEdit} disabled={saving}>
-              {saving ? 'Saving...' : 'Save Changes'}
+              {saving ? tc('actions.saving') : t('saveChanges')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -602,20 +686,20 @@ export function WorkspacesView() {
       <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Create Workspace</DialogTitle>
+            <DialogTitle>{t('createWorkspace')}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <Label htmlFor="create-name">Name</Label>
+              <Label htmlFor="create-name">{tc('labels.name')}</Label>
               <Input
                 id="create-name"
                 value={createForm.name}
                 onChange={(e) => setCreateForm(f => ({ ...f, name: e.target.value }))}
-                placeholder="Workspace name"
+                placeholder={t('workspaceNamePlaceholder')}
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="create-ownerEmail">Owner Email</Label>
+              <Label htmlFor="create-ownerEmail">{t('ownerEmail')}</Label>
               <Input
                 id="create-ownerEmail"
                 type="email"
@@ -626,9 +710,9 @@ export function WorkspacesView() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCreateDialog(false)}>Cancel</Button>
+            <Button variant="outline" onClick={() => setShowCreateDialog(false)}>{tc('actions.cancel')}</Button>
             <Button onClick={handleCreate} disabled={saving}>
-              {saving ? 'Creating...' : 'Create Workspace'}
+              {saving ? t('creating') : t('createWorkspace')}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -638,11 +722,11 @@ export function WorkspacesView() {
       <Dialog open={showAddMemberDialog} onOpenChange={setShowAddMemberDialog}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Add Member</DialogTitle>
+            <DialogTitle>{t('addMemberTitle')}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <Label htmlFor="add-member-email">User Email</Label>
+              <Label htmlFor="add-member-email">{t('userEmail')}</Label>
               <Input
                 id="add-member-email"
                 type="email"
@@ -652,23 +736,23 @@ export function WorkspacesView() {
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="add-member-role">Role</Label>
+              <Label htmlFor="add-member-role">{t('role')}</Label>
               <select
                 id="add-member-role"
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                 value={addMemberForm.role}
                 onChange={(e) => setAddMemberForm(f => ({ ...f, role: e.target.value }))}
               >
-                <option value="viewer">viewer</option>
-                <option value="editor">editor</option>
-                <option value="owner">owner</option>
+                <option value="viewer">{t('roleViewer')}</option>
+                <option value="editor">{t('roleEditor')}</option>
+                <option value="owner">{t('roleOwner')}</option>
               </select>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAddMemberDialog(false)}>Cancel</Button>
+            <Button variant="outline" onClick={() => setShowAddMemberDialog(false)}>{tc('actions.cancel')}</Button>
             <Button onClick={handleAddMember} disabled={addingMember}>
-              {addingMember ? 'Adding...' : 'Add Member'}
+              {addingMember ? tc('actions.adding') : t('addMemberTitle')}
             </Button>
           </DialogFooter>
         </DialogContent>

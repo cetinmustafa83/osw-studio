@@ -38,16 +38,15 @@ The application itself is **free and open source** (MIT license). However:
 ### Do I need an API key?
 
 - **Cloud providers** (OpenAI, Anthropic, etc.): Yes, get key from provider
-- **HuggingFace**: Free tier with $0.10/month credits — create a token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) with "Inference Providers" permission. On HF Spaces, OAuth sign-in is also available (no token needed).
+- **HuggingFace**: Billed to your HuggingFace account's credits, which a free account has none of (PRO includes $2 a month). Create a token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) with "Inference Providers" permission. On HF Spaces, OAuth sign-in is also available (no token needed).
 - **ChatGPT subscription** (Plus/Pro): No API key needed, uses interactive ChatGPT sign-in.
 - **Local providers** (Ollama, LM Studio, llama.cpp, mesh-llm): No, run models locally for free
 
 ### Is my data private?
 
 **Browser Mode** (default):
-- All data stays in your browser (IndexedDB)
-- Code never sent to OSW Studio servers (we don't have servers!)
-- Only sent to AI provider when you generate
+- Projects are stored in your browser (IndexedDB), not on a server
+- When you generate, the request goes to your AI provider through the app's own server (`/api/generate`), which passes it on without storing it
 
 **Server Mode** (optional):
 - Data stored locally on your server
@@ -110,6 +109,10 @@ The application itself is **free and open source** (MIT license). However:
 - Install Ollama or LM Studio
 - Download models
 - No internet needed for AI
+
+### Can I connect Claude Code or another MCP client?
+
+**Yes, in Server Mode.** Set `MCP_ENABLED=true`, then add the instance's `/api/mcp` URL from **Settings → MCP**. The connector can edit files, backend functions and tables, publish and unpublish deployments, and read analytics. It cannot delete a project or a deployment, manage members, or change API keys. See **[MCP Server](?doc=mcp-server)**.
 
 ### Can I collaborate with others?
 
@@ -359,7 +362,7 @@ AI guidance documents injected into the system prompt. They teach the AI how to 
 
 Reusable project starting points with files, structure, and metadata.
 
-**Built-in Templates**: Website Starter (minimal), Starter (Handlebars), Example Studios (multi-page portfolio), Starter (React + TypeScript), React Demo: Task Tracker, Starter (Preact + TypeScript), Starter (Svelte), Starter (Vue), Starter (Python), Starter (Lua), Landing Page with Contact Form (backend), Blog with Comments (backend)
+**Built-in Templates**: twenty, grouped by what you're setting out to make. Handlebars Starter and Static Starter for an empty website; Example Studios, Business Website, Portfolio & CV and Blog with Comments for sites you publish; LLM Wiki and Projects & Tasks for files you keep working in; Landing Page with Contact Form, Store Locator, Guided Chat, AI Assistant and To-do List for things people use; Spring Boot REST API to build elsewhere; and a closed Runtime starters section holding the eight minimal setups, one per runtime. See [Templates](TEMPLATES.md).
 
 **See**: [Templates Guide](?doc=templates)
 
