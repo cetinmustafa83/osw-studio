@@ -64,7 +64,9 @@ async function connect(name: string): Promise<Client> {
   if (!spec) throw new Error(`Unknown MCP server "${name}". Configured: ${Object.keys(getMcpServers()).join(', ') || 'none'}`);
   const client = new Client({ name: 'osw-studio', version: '1.0.0' });
   if ('command' in spec) {
-    const { StdioClientTransport, getDefaultEnvironment } = await import('@modelcontextprotocol/client/stdio');
+    // webpackIgnore: the stdio transport needs Node built-ins; this runs only on the server, loaded by Node at runtime
+    // rather than bundled (the shell this command lives in is also compiled for the browser).
+    const { StdioClientTransport, getDefaultEnvironment } = await import(/* webpackIgnore: true */ '@modelcontextprotocol/client/stdio');
     await withTimeout(client.connect(new StdioClientTransport({
       command: spec.command,
       args: spec.args ?? [],
