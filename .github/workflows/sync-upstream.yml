@@ -1,0 +1,27 @@
+name: Sync upstream into dfm-patched
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dfm-patched
+          fetch-depth: 0
+      - name: Merge upstream main (keeps our patch; fails loudly on conflict)
+        run: |
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/o-stahl/osw-studio.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then echo "up to date"; exit 0; fi
+          git merge --no-commit --no-ff upstream/main || { echo "::error::Merge conflict with upstream - the patch needs manual rework"; exit 1; }
+          # the default token cannot push workflow-file changes; keep our own workflows
+          git checkout HEAD -- .github/workflows
+          git commit -m "Merge upstream main"
+          git push origin dfm-patched
