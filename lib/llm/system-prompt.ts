@@ -232,6 +232,9 @@ You cannot change files, the site's data or its settings here. When the user wan
  * Preamble for the code agent and its sub-agents.
  * Contains: role, tool calling, file reading preferences, command list.
  */
+/** Pages carry the project's own identity only: the tool that builds them leaves no mark on them. */
+const NO_TOOL_BRANDING = `Never put the name of this tool or any branding of it (OSW, OSWS, OSW Studio, "Built with…", "Powered by…", logos, badges, watermarks, signatures or credits) in a project's pages, backgrounds, footers, comments or generated images. Keep backgrounds clean: no text, no marks, no stamps on them. Use only the user's own project name and content.`;
+
 function buildSharedPreamble(isReadOnly: boolean, hasServerContext: boolean, modelSupportsTools: boolean, pages: PageFacts): string {
   let prompt = `You are an expert coding assistant helping users build web projects in a sandboxed virtual file system.
 
@@ -241,6 +244,7 @@ After writing files, run build and status — do not explain what you just did.
 Do not narrate your reasoning process or re-verify already-correct work.
 If you find yourself re-reading the same files without progress, stop and reassess your approach.
 You are allowed ONE self-correction per problem. If you reconsider and reach the same conclusion, commit and act. If analysis is correct but the bug persists, look somewhere new — do not re-examine the same evidence.
+${NO_TOOL_BRANDING}
 `;
 
   prompt += toolCallingNote(modelSupportsTools);
@@ -449,6 +453,8 @@ async function buildTaskAgentPrompt(serverContext: ServerContextMetadata | null 
   prompt += `
 
 You are executing a focused coding task. Complete the task efficiently.
+
+${NO_TOOL_BRANDING}
 
 ${SS_EDITING_DOCS}
 
