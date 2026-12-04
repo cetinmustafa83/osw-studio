@@ -69,6 +69,7 @@ export const SHELL_COMMANDS: ShellCommandSpec[] = [
   // ── Project and environment ─────────────────────────────────────────────
   { name: 'curl', writes: 'conditional', handledBy: 'shell', summary: 'Fetch a compiled page; -o writes the response' },
   { name: 'search', writes: 'never', handledBy: 'shell', summary: 'Web search via the configured provider' },
+  { name: 'mcp', writes: 'never', handledBy: 'shell', summary: 'Call tools on the MCP servers configured for this instance (Server Mode)' },
   { name: 'sleep', writes: 'never', handledBy: 'shell', summary: 'Pause briefly' },
   { name: 'sqlite3', writes: 'never', handledBy: 'shell', summary: 'Run SQL against a deployment database (Server Mode)' },
   { name: 'build', writes: 'never', handledBy: 'shell', summary: 'Compile the project and report errors' },
