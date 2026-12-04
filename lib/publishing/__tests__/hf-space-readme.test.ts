@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { buildSpaceReadme } from '@/lib/publishing/hf-space-readme';
 
 describe('buildSpaceReadme', () => {
-  it('emits static-Space frontmatter with title, description, tag, and attribution', () => {
+  it('emits static-Space frontmatter with title, description and tag, with no credit line', () => {
     const md = buildSpaceReadme({ title: 'My Site', shortDescription: 'A demo' });
     expect(md).toMatch(/^---\n/);
     expect(md).toContain('title: My Site');
@@ -11,7 +11,7 @@ describe('buildSpaceReadme', () => {
     expect(md).toContain('colorTo: gray');
     expect(md).toContain('short_description: A demo');
     expect(md).toContain('- osw-studio');
-    expect(md).toContain('[OSW Studio](https://try.oswstudio.com)');
+    expect(md).not.toContain('Built with');
   });
   it('truncates short_description to 200 chars and strips newlines', () => {
     const md = buildSpaceReadme({ title: 'T', shortDescription: 'x'.repeat(300) + '\n\nmore' });

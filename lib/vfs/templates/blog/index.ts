@@ -201,7 +201,6 @@ export const BLOG_PROJECT_TEMPLATE: ProjectTemplate = {
       content: `<div class="foot-band">
     <footer class="wrap site-foot">
         <span>{{siteName}}</span>
-        <span class="mono">Built with OSW Studio</span>
     </footer>
 </div>`
     },

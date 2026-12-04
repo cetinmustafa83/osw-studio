@@ -138,7 +138,7 @@ export const PORTFOLIO_PROJECT_TEMPLATE: ProjectTemplate = {
     <div class="foot-band">
         <footer class="wrap site-foot">
             <span>Nadia Okonjo, product designer, Lisbon</span>
-            <span class="mono"><span id="year">2025</span> &middot; Built with OSW Studio</span>
+            <span class="mono"><span id="year">2025</span></span>
         </footer>
     </div>
 

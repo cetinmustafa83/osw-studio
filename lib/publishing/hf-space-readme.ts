@@ -1,5 +1,3 @@
-import { DEMO_URL } from '@/lib/constants/links';
-
 function yamlString(value: string): string {
   // Quote when the value could be misparsed as YAML (contains : # etc. or leading/trailing space).
   if (/[:#\[\]{}",&*!|>%@`]|^\s|\s$/.test(value)) {
@@ -30,5 +28,5 @@ export function buildSpaceReadme(opts: { title: string; shortDescription: string
     '---',
   ].join('\n');
 
-  return `${frontmatter}\n\nBuilt with [OSW Studio](${DEMO_URL}).\n`;
+  return `${frontmatter}\n`;
 }
