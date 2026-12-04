@@ -24,6 +24,7 @@ import { grepCommand } from './commands/grep';
 import { headCommand } from './commands/head';
 import { inspectCommand } from './commands/inspect';
 import { lsCommand } from './commands/ls';
+import { mcpCommand } from './commands/mcp';
 import { mkdirCommand } from './commands/mkdir';
 import { mvCommand } from './commands/mv';
 import { printfCommand } from './commands/printf';
@@ -63,6 +64,7 @@ export const SHELL_HANDLERS: Record<string, ShellHandler> = {
   'head': headCommand,
   'inspect': inspectCommand,
   'ls': lsCommand,
+  'mcp': mcpCommand,
   'mkdir': mkdirCommand,
   'mv': mvCommand,
   'printf': printfCommand,

@@ -14,6 +14,7 @@ export type GateDecision = 'ask' | 'allow';
 export const ASK_DEFAULT_KEYS: ReadonlySet<string> = new Set([
   'curl:external',
   'search',
+  'mcp',
   'generate-image',
   'rm',
 ]);
@@ -64,6 +65,7 @@ export const GATE_COMMANDS: GateCommand[] = [
   { command: 'ask', label: 'ask (prompt the user)', keys: ['ask'] },
   { command: 'generate-image', label: 'generate-image', keys: ['generate-image'] },
   { command: 'search', label: 'search (web)', keys: ['search'] },
+  { command: 'mcp', label: 'mcp (external tools)', keys: ['mcp'] },
 ];
 
 /** Commands that are intentionally never gated, shown as always-allowed in the matrix. */
@@ -171,6 +173,7 @@ export type ApprovalOutcome = 'once' | 'always' | 'deny';
 export function capabilityLabel(gateKey: string): string {
   if (gateKey === 'search' || gateKey.startsWith('curl:')) return 'Web access';
   if (gateKey === 'generate-image') return 'Image generation';
+  if (gateKey === 'mcp') return 'External MCP tools';
   if (gateKey === 'rm') return 'File deletion';
   return gateKey;
 }

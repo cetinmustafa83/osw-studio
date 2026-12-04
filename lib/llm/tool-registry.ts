@@ -153,7 +153,7 @@ export class ToolRegistry {
         name: 'bash',
         description: `Run commands in the virtual file system.
 
-Commands: cat, head, tail, ls, tree, grep, rg, find, mkdir, mv, cp, rm, touch, sed, ss, style, echo, printf, wc, sort, uniq, tr, curl, inspect, screenshot, search, sqlite3, python, python3, lua, preview, build, status, agent, runtime, ask.
+Commands: cat, head, tail, ls, tree, grep, rg, find, mkdir, mv, cp, rm, touch, sed, ss, style, echo, printf, wc, sort, uniq, tr, curl, inspect, screenshot, search, mcp, sqlite3, python, python3, lua, preview, build, status, agent, runtime, ask.
 Pipes (cmd1 | cmd2), redirects (> file, >> file), heredocs (<< 'EOF'), chaining (&&, ||, ;), and brace expansion ({a,b,c}) are supported.
 Run scripts: python <file>, lua <file> (for computation/output only — they run in a sandbox and CANNOT edit project files; use ss or cat > for edits). Files written to /output/ persist. Show output in preview: preview <path>.
 

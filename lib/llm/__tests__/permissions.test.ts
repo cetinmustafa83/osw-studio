@@ -134,7 +134,7 @@ describe('needsApproval', () => {
 
   it('ASK_DEFAULT_KEYS is the recommended consequential set', () => {
     expect([...ASK_DEFAULT_KEYS].sort()).toEqual(
-      ['curl:external', 'generate-image', 'rm', 'search'].sort()
+      ['curl:external', 'generate-image', 'mcp', 'rm', 'search'].sort()
     );
   });
 

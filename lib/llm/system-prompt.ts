@@ -77,6 +77,22 @@ function searchCommandDoc(modelSupportsTools: boolean): string {
 Optional flags: -n <count> (default 5), --markdown (include extracted page content per result). Returns numbered results (title, URL, snippet). To read a result in full, use: curl --markdown <url>.`;
 }
 
+/** Docs for the `mcp` command (only when this instance has MCP servers configured, server-side runs). */
+function mcpCommandDoc(modelSupportsTools: boolean, servers: string): string {
+  const example = modelSupportsTools
+    ? `bash({ command: "mcp call ninerouter web_search '{\\"query\\":\\"example\\"}'" })`
+    : "```bash\nmcp call ninerouter web_search '{\"query\":\"example\"}'\n```";
+  return `MCP command (call tools on external MCP servers configured for this instance: ${servers}):
+  ${example}
+Run \`mcp tools <server>\` first to see a server's tool names and input schemas; arguments are one JSON object. \`mcp servers\` lists the servers.`;
+}
+
+function mcpDocBlock(modelSupportsTools: boolean, isServerSideGeneration: boolean): string {
+  if (!isServerSideGeneration || typeof window !== 'undefined') return '';
+  const names = (process.env.OSW_MCP_SERVERS ? (() => { try { return Object.keys(JSON.parse(process.env.OSW_MCP_SERVERS)); } catch { return []; } })() : []);
+  return names.length ? mcpCommandDoc(modelSupportsTools, names.join(', ')) + '\n\n' : '';
+}
+
 export async function buildSystemPrompt(chatMode?: boolean, serverContext?: ServerContextMetadata | null, projectId?: string, agentType?: AgentType, modelSupportsTools = true, imageGenAvailable = false, webSearchAvailable = false, isServerSideGeneration = false, canSeeImages = false): Promise<string> {
   if (agentType === 'setup') return SETUP_SYSTEM_PROMPT;
   if (agentType === 'interview') return INTERVIEW_SYSTEM_PROMPT;
@@ -483,7 +499,7 @@ Runtime command (change project runtime):
 Valid runtimes: static, handlebars, react, preact, svelte, vue${isServerSideGeneration ? '' : ', python, lua'}.
 Changes the project runtime and updates .PROMPT.md if it hasn't been customized.${isServerSideGeneration ? '\nNote: python and lua runtimes are not available during server-side generation. Scripts in those runtimes will run when the user opens the preview in their browser.' : ''}
 
-${imageGenAvailable ? imageGenCommandDoc(modelSupportsTools) + '\n\n' : ''}${webSearchAvailable ? searchCommandDoc(modelSupportsTools) + '\n\n' : ''}Status command (always run before finishing):
+${imageGenAvailable ? imageGenCommandDoc(modelSupportsTools) + '\n\n' : ''}${webSearchAvailable ? searchCommandDoc(modelSupportsTools) + '\n\n' : ''}${mcpDocBlock(modelSupportsTools, isServerSideGeneration)}Status command (always run before finishing):
   ${modelSupportsTools ? 'bash({ command: "status --task \'the original request\' --done \'work completed\' --remaining \'none\' --complete" })' : '```bash\nstatus --task \'the original request\' --done \'work completed\' --remaining \'none\' --complete\n```'}
 End with --complete when done, or --incomplete if more work remains.
 
