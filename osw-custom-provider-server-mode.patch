@@ -1,0 +1,92 @@
+diff --git a/lib/llm/multi-agent-orchestrator.ts b/lib/llm/multi-agent-orchestrator.ts
+index 41bfc87..513093f 100644
+--- a/lib/llm/multi-agent-orchestrator.ts
++++ b/lib/llm/multi-agent-orchestrator.ts
+@@ -1187,7 +1187,7 @@ export class MultiAgentOrchestrator {
+       const cfg = this.getConfig();
+       const provider = cfg.getSelectedProvider();
+       const serverModel = cfg.getProviderModel(provider) || this.model || 'default-model';
+-      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: isFreeModels(serverModel) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : serverModel, baseUrl: '' };
++      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: isFreeModels(serverModel) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : serverModel, baseUrl: cfg.getProviderBaseUrl?.() ?? '', ...(cfg.getProviderCustomHeaders?.() ? { customHeaders: cfg.getProviderCustomHeaders() } : {}) };
+     }
+     const agent = this.assignment?.agent;
+     const provider = (agent?.provider ?? configManager.getSelectedProvider()) as ProviderId;
+diff --git a/lib/server-generate/server-config-manager.ts b/lib/server-generate/server-config-manager.ts
+index 32c22e8..aae7166 100644
+--- a/lib/server-generate/server-config-manager.ts
++++ b/lib/server-generate/server-config-manager.ts
+@@ -25,6 +25,15 @@ export class ServerConfigManager {
+     return this.params.provider;
+   }
+ 
++  /** Address of a custom (OpenAI-compatible) endpoint the client chose; '' for built-in providers. */
++  getProviderBaseUrl(): string {
++    return this.params.providerBaseUrl ?? '';
++  }
++
++  getProviderCustomHeaders(): Record<string, string> | undefined {
++    return this.params.providerCustomHeaders;
++  }
++
+   getProviderApiKey(provider: ProviderId): string | null {
+     return provider === this.params.provider ? this.params.apiKey : null;
+   }
+diff --git a/lib/server-generate/server-orchestrator-runner.ts b/lib/server-generate/server-orchestrator-runner.ts
+index 4059b36..77f7ee9 100644
+--- a/lib/server-generate/server-orchestrator-runner.ts
++++ b/lib/server-generate/server-orchestrator-runner.ts
+@@ -101,6 +101,7 @@ async function runTask(task: ServerTask, request: StartGenerationRequest, deps:
+     model: request.model,
+     apiKey: request.apiKey,
+     providerBaseUrl: request.providerConfig?.baseUrl,
++    providerCustomHeaders: request.providerConfig?.customHeaders,
+   };
+ 
+   const serverConfig = new ServerConfigManager(params, taskId);
+diff --git a/lib/server-generate/types.ts b/lib/server-generate/types.ts
+index d60c0fb..e94d41e 100644
+--- a/lib/server-generate/types.ts
++++ b/lib/server-generate/types.ts
+@@ -66,6 +66,7 @@ export interface ServerGenerationParams {
+   model: string;
+   apiKey: string;
+   providerBaseUrl?: string;
++  providerCustomHeaders?: Record<string, string>;
+   temperature?: number;
+   maxTokens?: number;
+   reasoningEnabled?: boolean;
+@@ -146,7 +147,7 @@ export interface StartGenerationRequest {
+   apiKey: string;
+   workspaceId?: string;
+   projectName?: string;
+-  providerConfig?: { baseUrl?: string; provider?: ProviderId };
++  providerConfig?: { baseUrl?: string; customHeaders?: Record<string, string>; provider?: ProviderId };
+   permissionMode?: 'auto' | 'ask' | 'custom';
+   permissionOverrides?: Record<string, 'ask' | 'allow'>;
+   /** Whether the client has a web-search provider configured. The server advertises the `search`
+@@ -174,7 +175,7 @@ export interface StartGenerationRequest {
+     semanticBlocks?: SentBlock[];
+     displayPrompt?: string;
+   };
+-  generationParams: Omit<ServerGenerationParams, 'provider' | 'model' | 'apiKey' | 'providerBaseUrl'>;
++  generationParams: Omit<ServerGenerationParams, 'provider' | 'model' | 'apiKey' | 'providerBaseUrl' | 'providerCustomHeaders'>;
+ }
+ 
+ /** Batch file fetch request */
+diff --git a/lib/stores/slices/orchestrator.ts b/lib/stores/slices/orchestrator.ts
+index ebc0e48..84749c1 100644
+--- a/lib/stores/slices/orchestrator.ts
++++ b/lib/stores/slices/orchestrator.ts
+@@ -1999,7 +1999,11 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
+           model,
+           apiKey,
+           workspaceId,
+-          providerConfig: { provider },
++          providerConfig: {
++            provider,
++            ...(getProvider(provider).baseUrl ? { baseUrl: getProvider(provider).baseUrl } : {}),
++            ...(getProvider(provider).customHeaders ? { customHeaders: getProvider(provider).customHeaders } : {}),
++          },
+           permissionMode: configManager.getPermissionMode(),
+           permissionOverrides: configManager.getPermissionOverrides(),
+           webSearchAvailable: configManager.isWebSearchConfigured(),
