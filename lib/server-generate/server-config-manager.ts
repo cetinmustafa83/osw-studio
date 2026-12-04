@@ -25,6 +25,15 @@ export class ServerConfigManager {
     return this.params.provider;
   }
 
+  /** Address of a custom (OpenAI-compatible) endpoint the client chose; '' for built-in providers. */
+  getProviderBaseUrl(): string {
+    return this.params.providerBaseUrl ?? '';
+  }
+
+  getProviderCustomHeaders(): Record<string, string> | undefined {
+    return this.params.providerCustomHeaders;
+  }
+
   getProviderApiKey(provider: ProviderId): string | null {
     return provider === this.params.provider ? this.params.apiKey : null;
   }

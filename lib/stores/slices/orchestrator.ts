@@ -1999,7 +1999,11 @@ export const createOrchestratorSlice: StateCreator<CombinedState, [], [], Orches
           model,
           apiKey,
           workspaceId,
-          providerConfig: { provider },
+          providerConfig: {
+            provider,
+            ...(getProvider(provider).baseUrl ? { baseUrl: getProvider(provider).baseUrl } : {}),
+            ...(getProvider(provider).customHeaders ? { customHeaders: getProvider(provider).customHeaders } : {}),
+          },
           permissionMode: configManager.getPermissionMode(),
           permissionOverrides: configManager.getPermissionOverrides(),
           webSearchAvailable: configManager.isWebSearchConfigured(),

@@ -1187,7 +1187,7 @@ export class MultiAgentOrchestrator {
       const cfg = this.getConfig();
       const provider = cfg.getSelectedProvider();
       const serverModel = cfg.getProviderModel(provider) || this.model || 'default-model';
-      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: isFreeModels(serverModel) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : serverModel, baseUrl: '' };
+      return { provider, apiKey: cfg.getProviderApiKey(provider) || '', model: isFreeModels(serverModel) ? (this.freeModelPick ?? FREE_MODELS_FALLBACK) : serverModel, baseUrl: cfg.getProviderBaseUrl?.() ?? '', ...(cfg.getProviderCustomHeaders?.() ? { customHeaders: cfg.getProviderCustomHeaders() } : {}) };
     }
     const agent = this.assignment?.agent;
     const provider = (agent?.provider ?? configManager.getSelectedProvider()) as ProviderId;

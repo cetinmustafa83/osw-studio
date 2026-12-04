@@ -101,6 +101,7 @@ async function runTask(task: ServerTask, request: StartGenerationRequest, deps: 
     model: request.model,
     apiKey: request.apiKey,
     providerBaseUrl: request.providerConfig?.baseUrl,
+    providerCustomHeaders: request.providerConfig?.customHeaders,
   };
 
   const serverConfig = new ServerConfigManager(params, taskId);

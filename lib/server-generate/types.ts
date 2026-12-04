@@ -66,6 +66,7 @@ export interface ServerGenerationParams {
   model: string;
   apiKey: string;
   providerBaseUrl?: string;
+  providerCustomHeaders?: Record<string, string>;
   temperature?: number;
   maxTokens?: number;
   reasoningEnabled?: boolean;
@@ -146,7 +147,7 @@ export interface StartGenerationRequest {
   apiKey: string;
   workspaceId?: string;
   projectName?: string;
-  providerConfig?: { baseUrl?: string; provider?: ProviderId };
+  providerConfig?: { baseUrl?: string; customHeaders?: Record<string, string>; provider?: ProviderId };
   permissionMode?: 'auto' | 'ask' | 'custom';
   permissionOverrides?: Record<string, 'ask' | 'allow'>;
   /** Whether the client has a web-search provider configured. The server advertises the `search`
@@ -174,7 +175,7 @@ export interface StartGenerationRequest {
     semanticBlocks?: SentBlock[];
     displayPrompt?: string;
   };
-  generationParams: Omit<ServerGenerationParams, 'provider' | 'model' | 'apiKey' | 'providerBaseUrl'>;
+  generationParams: Omit<ServerGenerationParams, 'provider' | 'model' | 'apiKey' | 'providerBaseUrl' | 'providerCustomHeaders'>;
 }
 
 /** Batch file fetch request */
